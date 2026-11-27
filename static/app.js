@@ -1,0 +1,331 @@
+// 3D viewer for solar-shade. All maths happens in the Rust server;
+// this file only draws the scene and talks to /api/*.
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const $ = (id) => document.getElementById(id);
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const fmt = (n, d = 0) => n.toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+
+// ---------- scene ----------
+const view = $("view");
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+view.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xdfe7ee);
+const camera = new THREE.PerspectiveCamera(45, 1, 1, 5000);
+camera.position.set(-250, 300, 350);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.maxPolarAngle = Math.PI * 0.48;
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 0.9));
+const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(4096, 4096);
+sunLight.shadow.bias = -0.0004;
+scene.add(sunLight, sunLight.target);
+
+const world = new THREE.Group();
+scene.add(world);
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize);
+resize();
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+
+// Local east/north/up metres → three.js (x = east, y = up, z = south).
+const toThree = (x, y, z = 0) => new THREE.Vector3(x, z, -y);
+
+// Same projection as src/geo.rs.
+function projection(lat0, lon0) {
+  const phi = lat0 * Math.PI / 180;
+  const my = 111132.92 - 559.82 * Math.cos(2 * phi) + 1.175 * Math.cos(4 * phi);
+  const mx = 111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi);
+  return { fwd: (lat, lon) => [(lon - lon0) * mx, (lat - lat0) * my], mx, my };
+}
+
+// ---------- state ----------
+let area = null, selected = -1, meshes = [], heat = null, sunPath = [];
+const matOk = new THREE.MeshStandardMaterial({ color: 0xd9d4cc, roughness: 0.9 });
+const matEst = new THREE.MeshStandardMaterial({ color: 0xc9c0e0, roughness: 0.9 });
+const matSel = new THREE.MeshStandardMaterial({ color: 0xff8a3d, roughness: 0.7 });
+
+// ---------- loading an area ----------
+$("search").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  $("results-list").innerHTML = "";
+  if (m) return loadArea(+m[1], +m[2]);
+  status("load-status", "Searching…");
+  try {
+    const res = await api(`/api/geocode?q=${encodeURIComponent(q)}`);
+    if (!res.length) return status("load-status", "Nothing found. Try another spelling, or paste coordinates.", true);
+    status("load-status", "Pick one:");
+    for (const r of res) {
+      const b = document.createElement("button");
+      b.textContent = r.name;
+      b.title = r.name;
+      b.onclick = () => { $("results-list").innerHTML = ""; loadArea(r.lat, r.lon); };
+      $("results-list").append(b);
+    }
+  } catch (err) { status("load-status", err.message, true); }
+});
+
+async function loadArea(lat, lon) {
+  status("load-status", "Downloading buildings and sunshine data… (up to ~30 s the first time)");
+  $("hint").textContent = "Loading…";
+  try {
+    area = await api(`/api/area?lat=${lat}&lon=${lon}&radius=300`);
+  } catch (err) {
+    $("hint").textContent = "Search for a place to start";
+    return status("load-status", err.message, true);
+  }
+  if (!area.buildings.length) return status("load-status", "No buildings mapped here. Try a spot nearby.", true);
+  const est = area.buildings.filter((b) => b.estimated).length;
+  status("load-status", `${area.buildings.length} buildings loaded` +
+    (est ? `, ${est} with guessed heights (purple)` : "") + ".");
+  history.replaceState(null, "", `?lat=${lat}&lon=${lon}`);
+  buildScene();
+  select(pickCentre());
+  await loadSunPath();
+}
+
+function buildScene() {
+  world.clear();
+  meshes = [];
+  heat = null;
+  selected = -1;
+  const proj = projection(area.lat, area.lon);
+  addGround(proj, area.radius + 150);
+  area.buildings.forEach((b, i) => {
+    const shape = new THREE.Shape(b.poly.map(([x, y]) => new THREE.Vector2(x, y)));
+    const g = new THREE.ExtrudeGeometry(shape, { depth: b.h - b.min_h, bevelEnabled: false });
+    g.rotateX(-Math.PI / 2);
+    g.translate(0, b.min_h, 0);
+    const mesh = new THREE.Mesh(g, b.estimated ? matEst : matOk);
+    mesh.castShadow = mesh.receiveShadow = true;
+    mesh.userData.idx = i;
+    world.add(mesh);
+    meshes.push(mesh);
+  });
+  const r = area.radius;
+  Object.assign(sunLight.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: 1, far: 3000 });
+  sunLight.shadow.camera.updateProjectionMatrix();
+  $("hint").textContent = "Drag to orbit · scroll to zoom · click a roof";
+}
+
+// OpenStreetMap tiles laid flat as the ground.
+function addGround(proj, r) {
+  const z = 17, n = 2 ** z;
+  const tx = (lon) => Math.floor((lon + 180) / 360 * n);
+  const ty = (lat) => { const p = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(p) + 1 / Math.cos(p)) / Math.PI) / 2 * n); };
+  const tLon = (x) => x / n * 360 - 180;
+  const tLat = (y) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+  const dLat = r / proj.my, dLon = r / proj.mx;
+  const x0 = tx(area.lon - dLon), x1 = tx(area.lon + dLon);
+  const y0 = ty(area.lat + dLat), y1 = ty(area.lat - dLat);
+  const loader = new THREE.TextureLoader();
+  loader.crossOrigin = "anonymous";
+  const base = new THREE.Mesh(new THREE.PlaneGeometry(r * 4, r * 4),
+    new THREE.MeshStandardMaterial({ color: 0xe8e4dc }));
+  base.rotation.x = -Math.PI / 2; base.position.y = -0.2; base.receiveShadow = true;
+  world.add(base);
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+    const [ax, ay] = proj.fwd(tLat(y), tLon(x)), [bx, by] = proj.fwd(tLat(y + 1), tLon(x + 1));
+    const tex = loader.load(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(bx - ax, ay - by),
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 1 }));
+    m.rotation.x = -Math.PI / 2;
+    m.position.copy(toThree((ax + bx) / 2, (ay + by) / 2, -0.1));
+    m.receiveShadow = true;
+    world.add(m);
+  }
+}
+
+function centroid(b) {
+  return [b.poly.reduce((s, p) => s + p[0], 0) / b.poly.length, b.poly.reduce((s, p) => s + p[1], 0) / b.poly.length];
+}
+
+function pickCentre() {
+  let best = -1, bestD = Infinity;
+  area.buildings.forEach((b, i) => {
+    const [cx, cy] = centroid(b);
+    const d = cx * cx + cy * cy;
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
+
+// ---------- selecting a roof ----------
+const ray = new THREE.Raycaster();
+let downAt = null;
+renderer.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener("pointerup", (e) => {
+  if (!area || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
+  const hit = ray.intersectObjects(meshes)[0];
+  if (hit) select(hit.object.userData.idx);
+});
+
+function select(i) {
+  if (i < 0) return;
+  if (selected >= 0) meshes[selected].material = area.buildings[selected].estimated ? matEst : matOk;
+  selected = i;
+  meshes[i].material = matSel;
+  if (heat) { world.remove(heat); heat = null; }
+  $("out").hidden = true;
+  status("an-status", "");
+  const b = area.buildings[i];
+  $("sel").innerHTML = `<span class="bname"></span>${b.estimated ? '<span class="badge">height guessed</span>' : ""}`;
+  $("sel").querySelector(".bname").textContent = b.name || `Building (${b.kind || "unknown type"})`;
+  $("sel-form").hidden = false;
+  $("height").value = b.h.toFixed(1);
+  $("height-note").textContent = b.estimated
+    ? "OpenStreetMap has no height for this building. Count the floors × 3 m and correct it for a real result."
+    : "Height from OpenStreetMap. Map data can be wrong, so check it if the 3D shape looks off.";
+  $("go").disabled = false;
+  const [cx, cy] = centroid(b);
+  controls.target.copy(toThree(cx, cy, b.h / 2));
+}
+
+// Redraw the chosen building at the corrected height.
+$("height").addEventListener("change", () => {
+  const h = parseFloat($("height").value);
+  if (selected < 0 || !(h > 0.5)) return;
+  const b = area.buildings[selected];
+  const shape = new THREE.Shape(b.poly.map(([x, y]) => new THREE.Vector2(x, y)));
+  const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(0.5, h - b.min_h), bevelEnabled: false });
+  g.rotateX(-Math.PI / 2);
+  g.translate(0, b.min_h, 0);
+  meshes[selected].geometry.dispose();
+  meshes[selected].geometry = g;
+  if (heat) { world.remove(heat); heat = null; $("out").hidden = true; }
+});
+
+// ---------- analysis ----------
+$("go").addEventListener("click", async () => {
+  if (selected < 0) return;
+  $("go").disabled = true;
+  status("an-status", "Tracing shadows for every square metre over a whole year…");
+  try {
+    const r = await api("/api/roof", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        area: area.id, building: selected, height: parseFloat($("height").value),
+        params: { tilt: +$("tilt").value, azimuth: +$("azimuth").value, panel_watts: +$("watts").value },
+      }),
+    });
+    showReport(r);
+    status("an-status", `Done: ${fmt(r.cells.length)} roof points in ${fmt(r.millis)} ms.`);
+  } catch (err) { status("an-status", err.message, true); }
+  $("go").disabled = false;
+});
+
+const STOPS = [[0.4, 0x2b1b6b], [0.6, 0x8f2d8f], [0.75, 0xe0475b], [0.85, 0xf88f3a], [1.0, 0xffe066]];
+function heatColor(v) {
+  const c = new THREE.Color();
+  if (v <= STOPS[0][0]) return c.setHex(STOPS[0][1]);
+  for (let k = 1; k < STOPS.length; k++) {
+    if (v <= STOPS[k][0]) {
+      const t = (v - STOPS[k - 1][0]) / (STOPS[k][0] - STOPS[k - 1][0]);
+      return c.setHex(STOPS[k - 1][1]).lerp(new THREE.Color(STOPS[k][1]), t);
+    }
+  }
+  return c.setHex(STOPS.at(-1)[1]);
+}
+
+function showReport(r) {
+  if (heat) world.remove(heat);
+  const s = r.cell_m * 0.92;
+  const geo = new THREE.PlaneGeometry(s, s);
+  geo.rotateX(-Math.PI / 2);
+  heat = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial(), r.cells.length);
+  const m = new THREE.Matrix4();
+  r.cells.forEach((c, i) => {
+    m.makeTranslation(c.x, r.z - 0.25, -c.y);
+    heat.setMatrixAt(i, m);
+    heat.setColorAt(i, heatColor(c.ratio));
+  });
+  world.add(heat);
+
+  $("out").hidden = false;
+  $("k-kwh").textContent = fmt(r.annual_kwh);
+  $("k-kwp").textContent = fmt(r.kwp, 1);
+  $("k-panels").textContent = `kWp · ${fmt(r.panels)} panels`;
+  $("k-yield").textContent = fmt(r.specific_yield);
+  $("k-shade").textContent = `${fmt(r.shade_loss_pct, 1)}%`;
+  $("k-good").textContent = `${fmt(r.good_m2)} m²`;
+  drawChart(r.monthly_kwh);
+  $("method").textContent =
+    `Good area = spots losing ≤15% to shade, of ${fmt(r.roof_m2)} m² roof. Panels cover ${fmt(r.packing * 100)}% of it ` +
+    `(tilted rows need gaps). ${fmt(r.blockers)} nearby buildings can shade this roof. Sunshine: ${r.climate_source}, ` +
+    `${fmt(r.horizontal_kwh_m2)} kWh/m² a year on flat ground. Trees, chimneys and terrain are not modelled. ` +
+    `This is an estimate, not an installer's quote.`;
+}
+
+function drawChart(vals) {
+  const W = 320, H = 130, pad = 18, max = Math.max(...vals, 1), bw = (W - 4) / 12;
+  const bars = vals.map((v, i) => {
+    const h = (v / max) * (H - pad - 8);
+    return `<rect x="${i * bw + 3}" y="${H - pad - h}" width="${bw - 5}" height="${h}" rx="2"><title>${MONTHS[i]}: ${fmt(v)} kWh</title></rect>` +
+      `<text x="${i * bw + bw / 2 + 1}" y="${H - 4}" text-anchor="middle">${MONTHS[i][0]}</text>`;
+  }).join("");
+  $("chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="kWh per month">${bars}</svg>`;
+}
+
+// ---------- sun / shadows ----------
+MONTHS.forEach((m, i) => $("month").add(new Option(m, i + 1)));
+$("month").value = String(new Date().getMonth() + 1);
+$("month").addEventListener("change", loadSunPath);
+$("hour").addEventListener("input", placeSun);
+
+async function loadSunPath() {
+  if (!area) return;
+  sunPath = await api(`/api/sunpath?lat=${area.lat}&lon=${area.lon}&month=${$("month").value}`);
+  placeSun();
+}
+
+function placeSun() {
+  if (!sunPath.length) return;
+  const p = sunPath[Math.round(($("hour").value / 100) * (sunPath.length - 1))];
+  const solar = ((p.hour_utc + area.lon / 15) % 24 + 24) % 24;
+  $("hour-l").textContent = `${String(Math.floor(solar)).padStart(2, "0")}:${String(Math.floor((solar % 1) * 60)).padStart(2, "0")}`;
+  sunLight.position.copy(toThree(p.dir[0], p.dir[1], p.dir[2]).multiplyScalar(1200));
+  sunLight.target.position.set(0, 0, 0);
+  sunLight.intensity = 0.6 + 2.0 * Math.min(1, p.altitude / 30);
+}
+
+// Open straight at a place: /?lat=47.9189&lon=106.9176 (optionally &analyse=1).
+const qs = new URLSearchParams(location.search);
+if (qs.has("lat") && qs.has("lon")) {
+  $("q").value = `${qs.get("lat")}, ${qs.get("lon")}`;
+  loadArea(+qs.get("lat"), +qs.get("lon")).then(() => { if (qs.has("analyse") && selected >= 0) $("go").click(); });
+}
+
+// ---------- helpers ----------
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Server error ${res.status}`);
+  return body;
+}
+
+function status(id, msg, err = false) {
+  $(id).textContent = msg;
+  $(id).classList.toggle("err", err);
+}

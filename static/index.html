@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solar Shade</title>
+<style>
+  :root {
+    --bg: #f4f2ee; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70;
+    --line: #e3e0da; --accent: #e8590c; --accent-ink: #ffffff;
+    --warn: #b7791f; --chip: #f1efe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --panel: #1e1e21; --ink: #f2f2f2; --muted: #9a9aa2;
+      --line: #313136; --accent: #ff7a2f; --accent-ink: #141416;
+      --warn: #f2b45b; --chip: #2a2a2e; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto;
+    padding: 18px 18px 40px; }
+  h1 { font-size: 18px; margin: 0 0 2px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 16px; font-size: 13px; }
+  section { border-top: 1px solid var(--line); padding: 14px 0; }
+  .step { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .06em; margin-bottom: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  input, select, button { font: inherit; color: inherit; }
+  input[type=text], input[type=number], select { width: 100%; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--chip); cursor: pointer; white-space: nowrap; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent;
+    font-weight: 600; width: 100%; padding: 11px; }
+  button:disabled { opacity: .45; cursor: default; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+  #results-list button { display: block; width: 100%; text-align: left; margin-top: 4px;
+    font-size: 13px; background: var(--bg); overflow: hidden; text-overflow: ellipsis; }
+  .status { font-size: 13px; color: var(--muted); margin-top: 8px; min-height: 1.2em; }
+  .status.err { color: #e03131; }
+  .badge { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 99px;
+    background: var(--chip); color: var(--warn); margin-left: 6px; }
+  .bname { font-weight: 600; }
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 4px 0 10px; }
+  .kpi { background: var(--bg); border-radius: 10px; padding: 10px; }
+  .kpi b { display: block; font-size: 20px; letter-spacing: -0.02em; }
+  .kpi span { font-size: 12px; color: var(--muted); }
+  .kpi.big { grid-column: span 2; }
+  .kpi.big b { font-size: 28px; color: var(--accent); }
+  .note { font-size: 12px; color: var(--muted); }
+  #chart svg { width: 100%; height: 130px; display: block; }
+  #chart rect { fill: var(--accent); }
+  #chart text { fill: var(--muted); font-size: 11px; }
+  .legend { height: 10px; border-radius: 5px; margin: 6px 0 2px;
+    background: linear-gradient(90deg,#2b1b6b,#8f2d8f 35%,#e0475b 60%,#f88f3a 80%,#ffe066); }
+  .legend-l { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  main { position: relative; overflow: hidden; }
+  canvas { display: block; }
+  #hint { position: absolute; left: 50%; top: 16px; transform: translateX(-50%);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 99px; padding: 6px 14px;
+    font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,.08); pointer-events: none; white-space: nowrap; }
+  #attr { position: absolute; right: 8px; bottom: 6px; font-size: 12px; color: var(--muted);
+    background: var(--panel); padding: 1px 6px; border-radius: 4px; opacity: .85; }
+  #attr a { color: inherit; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  @media (max-width: 760px) {
+    #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
+    main { order: -1; height: 55vh; }
+    aside { border-right: 0; padding: 16px; }
+  }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <h1>Solar Shade</h1>
+    <p class="sub">How much solar power can this roof make, and what shades it?</p>
+
+    <section>
+      <div class="step">1 · Find a place</div>
+      <form id="search" class="row">
+        <input id="q" type="text" placeholder="Address, or 47.9189, 106.9176" autocomplete="off" required>
+        <button type="submit">Search</button>
+      </form>
+      <div id="results-list"></div>
+      <div id="load-status" class="status"></div>
+    </section>
+
+    <section>
+      <div class="step">2 · Click a roof</div>
+      <div id="sel" class="note">No building selected yet.</div>
+      <div id="sel-form" hidden>
+        <div class="grid2">
+          <div><label for="height">Building height (m)</label><input id="height" type="number" min="1" max="600" step="0.5"></div>
+          <div><label for="tilt">Panel tilt (°)</label><input id="tilt" type="number" min="0" max="90" value="35"></div>
+          <div><label for="azimuth">Panels face</label>
+            <select id="azimuth">
+              <option value="180" selected>South</option><option value="135">South-east</option>
+              <option value="225">South-west</option><option value="90">East</option>
+              <option value="270">West</option><option value="0">North</option>
+            </select></div>
+          <div><label for="watts">Panel size (W)</label><input id="watts" type="number" min="100" max="800" value="450"></div>
+        </div>
+        <p class="note" id="height-note"></p>
+      </div>
+    </section>
+
+    <section>
+      <div class="step">3 · Analyse</div>
+      <button id="go" class="primary" disabled>Analyse this roof</button>
+      <div id="an-status" class="status"></div>
+      <div id="out" hidden>
+        <div class="kpis">
+          <div class="kpi big"><b id="k-kwh">—</b><span>kWh per year</span></div>
+          <div class="kpi"><b id="k-kwp">—</b><span id="k-panels">kWp</span></div>
+          <div class="kpi"><b id="k-yield">—</b><span>kWh per kWp</span></div>
+          <div class="kpi"><b id="k-shade">—</b><span>average shade loss</span></div>
+          <div class="kpi"><b id="k-good">—</b><span>good roof area</span></div>
+        </div>
+        <div id="chart"></div>
+        <div class="legend"></div>
+        <div class="legend-l"><span>heavy shade</span><span>no shade</span></div>
+        <p class="note" id="method"></p>
+      </div>
+    </section>
+
+    <section>
+      <div class="step">Shadows at</div>
+      <div class="grid2">
+        <div><label for="month">Month</label><select id="month"></select></div>
+        <div><label for="hour">Solar time: <b id="hour-l">12:00</b></label>
+          <input id="hour" type="range" min="0" max="100" value="50"></div>
+      </div>
+      <p class="note">Solar time: 12:00 is when the sun is highest, not clock time.</p>
+    </section>
+  </aside>
+  <main id="view">
+    <div id="hint">Search for a place to start</div>
+    <div id="attr">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · Sunshine: NASA POWER</div>
+  </main>
+</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
