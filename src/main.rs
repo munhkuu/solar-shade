@@ -7,6 +7,7 @@ mod osm;
 mod server;
 mod shade;
 mod sun;
+mod sunlight;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};

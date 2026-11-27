@@ -3,6 +3,7 @@
 use crate::climate::{self, Climate};
 use crate::energy::{self, Params};
 use crate::osm::{self, Building, USER_AGENT};
+use crate::sunlight;
 use anyhow::Result;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -73,6 +74,8 @@ pub async fn serve(port: u16) -> Result<()> {
         .route("/api/area", get(area))
         .route("/api/roof", post(roof))
         .route("/api/sunpath", get(sunpath))
+        .route("/api/facade", post(facade))
+        .route("/api/window", post(window))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("solar-shade running at http://localhost:{port}  (Ctrl+C to stop)");
@@ -174,4 +177,58 @@ struct SunQ {
 
 async fn sunpath(Query(q): Query<SunQ>) -> Json<Value> {
     Json(json!(energy::sun_path(q.lat, q.lon, q.month)))
+}
+
+#[derive(Deserialize)]
+struct FacadeReq {
+    area: String,
+    building: usize,
+    height: Option<f64>,
+    /// A clicked point on a wall (local metres); only used by /api/window.
+    x: Option<f64>,
+    y: Option<f64>,
+    z: Option<f64>,
+}
+
+/// Looks up the area and applies the height correction for the chosen building.
+fn prepare(s: &AppState, r: &FacadeReq) -> Result<(Arc<Area>, Vec<Building>), ApiError> {
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    if r.building >= area.buildings.len() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "no such building".into()));
+    }
+    let mut buildings = area.buildings.clone();
+    if let Some(h) = r.height.filter(|h| *h > 0.5 && *h < 1000.0) {
+        buildings[r.building].h = h.max(buildings[r.building].min_h + 0.5);
+    }
+    Ok((area, buildings))
+}
+
+async fn facade(State(s): State<Shared>, Json(r): Json<FacadeReq>) -> Result<Json<Value>, ApiError> {
+    let (area, buildings) = prepare(&s, &r)?;
+    let report = tokio::task::spawn_blocking(move || {
+        sunlight::analyze_facade(&buildings, r.building, area.lat, area.lon)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(report)))
+}
+
+async fn window(State(s): State<Shared>, Json(r): Json<FacadeReq>) -> Result<Json<Value>, ApiError> {
+    let (area, buildings) = prepare(&s, &r)?;
+    let (Some(x), Some(y), Some(z)) = (r.x, r.y, r.z) else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "x, y and z are required".into()));
+    };
+    let report = tokio::task::spawn_blocking(move || {
+        let w = sunlight::window_at(&buildings[r.building], [x, y], z);
+        sunlight::analyze_window(&buildings, w, area.lat, area.lon)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(report)))
 }

@@ -1,6 +1,11 @@
 # solar-shade
 
-How much solar power can a roof make, and what shades it?
+Two tools on one shadow engine:
+
+- **Roof solar:** how much solar power a roof can make, and what shades it.
+- **Window sunlight:** how many hours of direct sun every window on every floor
+  gets, what blocks it, and whether it meets the Korean courts' winter sunlight
+  standard (일조권): on 21 Dec, 2 h unbroken sun between 09:00 and 15:00, or 4 h in total between 08:00 and 16:00.
 
 Type an address (or paste coordinates), click a roof, and get a shade heatmap,
 panel count, kWp and yearly/monthly kWh. Everything is computed locally in
@@ -18,6 +23,11 @@ cargo run --release -- analyze --lat 47.9189 --lon 106.9176 [--height 20] [--til
 ```
 
 Link straight to a place: `http://localhost:8080/?lat=47.9189&lon=106.9176&analyse=1`
+(add `&mode=sun` for window sunlight).
+
+In sunlight mode, click a building and press *Analyse all windows* to colour
+its facade, then click any wall for that window's 21 December timeline, sun
+hours by month, how much sky it sees, and the buildings that block its sun.
 
 Downloads are cached in `~/.cache/solar-shade/`.
 

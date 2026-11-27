@@ -56,6 +56,34 @@ function projection(lat0, lon0) {
 
 // ---------- state ----------
 let area = null, selected = -1, meshes = [], heat = null, sunPath = [];
+let mode = "solar", facadeMesh = null, winMarker = null;
+
+// ---------- mode tabs ----------
+const SUBTITLES = {
+  solar: "How much solar power can this roof make, and what shades it?",
+  sun: "How many hours of sun does each window get, and what blocks it?",
+};
+document.querySelectorAll(".tabs button").forEach((t) => t.addEventListener("click", () => setMode(t.dataset.mode)));
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll(".tabs button").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.mode === m)));
+  $("sub").textContent = SUBTITLES[m];
+  $("solar-sec").hidden = m !== "solar";
+  $("sun-sec").hidden = m !== "sun";
+  document.querySelectorAll(".solar-only").forEach((e) => (e.hidden = m !== "solar"));
+  $("step2").textContent = m === "solar" ? "2 · Click a roof" : "2 · Click a building";
+  clearOverlays();
+  if (area) $("hint").textContent = m === "solar"
+    ? "Drag to orbit · scroll to zoom · click a roof"
+    : "Click a building, then any of its walls for one window";
+}
+
+function clearOverlays() {
+  for (const o of [heat, facadeMesh, winMarker]) if (o) world.remove(o);
+  heat = facadeMesh = winMarker = null;
+  $("out").hidden = $("sun-out").hidden = $("win-out").hidden = true;
+  status("an-status", ""); status("sun-status", "");
+}
 const matOk = new THREE.MeshStandardMaterial({ color: 0xd9d4cc, roughness: 0.9 });
 const matEst = new THREE.MeshStandardMaterial({ color: 0xc9c0e0, roughness: 0.9 });
 const matSel = new THREE.MeshStandardMaterial({ color: 0xff8a3d, roughness: 0.7 });
@@ -95,16 +123,16 @@ async function loadArea(lat, lon) {
   const est = area.buildings.filter((b) => b.estimated).length;
   status("load-status", `${area.buildings.length} buildings loaded` +
     (est ? `, ${est} with guessed heights (purple)` : "") + ".");
-  history.replaceState(null, "", `?lat=${lat}&lon=${lon}`);
+  history.replaceState(null, "", `?lat=${lat}&lon=${lon}${mode === "sun" ? "&mode=sun" : ""}`);
   buildScene();
-  select(pickCentre());
+  select(pickCentre(), true);
   await loadSunPath();
 }
 
 function buildScene() {
   world.clear();
   meshes = [];
-  heat = null;
+  heat = facadeMesh = winMarker = null;
   selected = -1;
   const proj = projection(area.lat, area.lon);
   addGround(proj, area.radius + 150);
@@ -122,7 +150,9 @@ function buildScene() {
   const r = area.radius;
   Object.assign(sunLight.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: 1, far: 3000 });
   sunLight.shadow.camera.updateProjectionMatrix();
-  $("hint").textContent = "Drag to orbit · scroll to zoom · click a roof";
+  $("hint").textContent = mode === "solar"
+    ? "Drag to orbit · scroll to zoom · click a roof"
+    : "Click a building, then any of its walls for one window";
 }
 
 // OpenStreetMap tiles laid flat as the ground.
@@ -178,17 +208,21 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
     -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(meshes)[0];
-  if (hit) select(hit.object.userData.idx);
+  if (!hit) return;
+  const idx = hit.object.userData.idx;
+  const wall = hit.face && Math.abs(hit.face.normal.y) < 0.3;
+  if (mode === "sun" && idx === selected && wall) return analyseWindow(hit.point);
+  select(idx);
+  if (mode === "sun" && wall) analyseWindow(hit.point);
 });
 
-function select(i) {
+function select(i, fly = false) {
   if (i < 0) return;
   if (selected >= 0) meshes[selected].material = area.buildings[selected].estimated ? matEst : matOk;
   selected = i;
   meshes[i].material = matSel;
-  if (heat) { world.remove(heat); heat = null; }
-  $("out").hidden = true;
-  status("an-status", "");
+  clearOverlays();
+  $("go-sun").disabled = false;
   const b = area.buildings[i];
   $("sel").innerHTML = `<span class="bname"></span>${b.estimated ? '<span class="badge">height guessed</span>' : ""}`;
   $("sel").querySelector(".bname").textContent = b.name || `Building (${b.kind || "unknown type"})`;
@@ -200,6 +234,11 @@ function select(i) {
   $("go").disabled = false;
   const [cx, cy] = centroid(b);
   controls.target.copy(toThree(cx, cy, b.h / 2));
+  if (fly) {
+    // Look at the building from the south-east, far enough to see its neighbours.
+    const size = Math.max(b.bbox_w || 0, 40, b.h * 2);
+    camera.position.copy(controls.target).add(new THREE.Vector3(size * 1.6, size * 1.3, size * 2.2));
+  }
 }
 
 // Redraw the chosen building at the corrected height.
@@ -213,8 +252,113 @@ $("height").addEventListener("change", () => {
   g.translate(0, b.min_h, 0);
   meshes[selected].geometry.dispose();
   meshes[selected].geometry = g;
-  if (heat) { world.remove(heat); heat = null; $("out").hidden = true; }
+  clearOverlays();
 });
+
+// ---------- window sunlight ----------
+const sunBody = (extra = {}) => JSON.stringify({
+  area: area.id, building: selected, height: parseFloat($("height").value), ...extra,
+});
+
+$("go-sun").addEventListener("click", async () => {
+  if (selected < 0) return;
+  $("go-sun").disabled = true;
+  status("sun-status", "Checking every window on every floor for three days of the year…");
+  try {
+    const r = await api("/api/facade", { method: "POST", headers: { "Content-Type": "application/json" }, body: sunBody() });
+    showFacade(r);
+    status("sun-status", `Done: ${fmt(r.points.length)} windows in ${fmt(r.millis)} ms. Click a wall for one window.`);
+  } catch (err) { status("sun-status", err.message, true); }
+  $("go-sun").disabled = false;
+});
+
+// 0 h → deep purple, 6 h or more → yellow (same scale as the roof heatmap).
+const sunColor = (h) => heatColor(0.4 + 0.6 * Math.min(1, h / 6));
+
+function showFacade(r) {
+  if (facadeMesh) world.remove(facadeMesh);
+  const geo = new THREE.PlaneGeometry(Math.min(2.2, r.spacing_m * 0.8), Math.min(2.2, r.floor_h * 0.65));
+  facadeMesh = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }), r.points.length);
+  const o = new THREE.Object3D();
+  r.points.forEach((p, i) => {
+    o.position.copy(toThree(p.x - p.nx * 0.15, p.y - p.ny * 0.15, p.z));
+    o.lookAt(toThree(p.x + p.nx * 5, p.y + p.ny * 5, p.z));
+    o.updateMatrix();
+    facadeMesh.setMatrixAt(i, o.matrix);
+    facadeMesh.setColorAt(i, sunColor(p.winter_h));
+  });
+  world.add(facadeMesh);
+
+  $("sun-out").hidden = false;
+  $("s-pass").textContent = `${fmt(r.pass_pct)}%`;
+  $("s-winter").textContent = `${fmt(r.mean_winter_h, 1)} h`;
+  $("s-count").textContent = fmt(r.points.length);
+  const rows = [...r.floors].reverse().map((f) =>
+    `<tr><td>Floor ${f.floor}</td><td>${fmt(f.mean_winter_h, 1)} h</td><td>${fmt(f.pass_pct)}%</td></tr>`).join("");
+  $("s-floors").innerHTML = `<tr><th>Floor</th><th>Sun on 21 Dec</th><th>Meets standard</th></tr>${rows}`;
+}
+
+const COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"];
+
+async function analyseWindow(point) {
+  const x = point.x, y = -point.z, z = point.y;
+  status("sun-status", "Checking this window for every month of the year…");
+  try {
+    const r = await api("/api/window", { method: "POST", headers: { "Content-Type": "application/json" }, body: sunBody({ x, y, z }) });
+    showWindow(r);
+    status("sun-status", "");
+  } catch (err) { status("sun-status", err.message, true); }
+}
+
+function showWindow(r) {
+  if (winMarker) world.remove(winMarker);
+  winMarker = new THREE.Mesh(new THREE.SphereGeometry(0.9, 16, 12), new THREE.MeshBasicMaterial({ color: 0x1c7ed6 }));
+  winMarker.position.copy(toThree(r.x, r.y, r.z));
+  world.add(winMarker);
+
+  const b = area.buildings[selected];
+  const floorH = (parseFloat($("height").value) - b.min_h) / Math.max(1, Math.round((parseFloat($("height").value) - b.min_h) / 3));
+  const floor = Math.floor((r.z - b.min_h) / floorH) + 1;
+  const face = COMPASS[Math.round(r.facing_deg / 45) % 8];
+  const w = r.winter;
+  $("win-out").hidden = false;
+  $("w-title").innerHTML = `Floor ${floor}, faces ${face} · ` +
+    (w.passes ? '<span class="yes">meets the standard</span>' : '<span class="no">below the standard</span>');
+  $("w-winter").textContent = `${fmt(w.total_h, 1)} h`;
+  $("w-cont").textContent = `${fmt(w.continuous_9_15_h, 1)} h`;
+  $("w-year").textContent = fmt(r.sun_hours_per_year);
+  $("w-sky").textContent = `${fmt(r.sky_view_pct)}%`;
+  drawTimeline(r.winter_timeline);
+  drawHours(r.monthly_h);
+  $("w-blockers").innerHTML = r.blockers.length
+    ? `<div class="note" style="margin-top:10px">What blocks the sun most (hours a year)</div><div class="blk">` +
+      r.blockers.map((k) => `<div><span>${esc(k.name || `Building (${k.kind || "unknown"})`)}, ${fmt(k.height)} m tall, ${fmt(k.distance_m)} m away</span><span>${fmt(k.hours_per_year)} h</span></div>`).join("") + "</div>"
+    : '<p class="note">No building blocks this window’s sun.</p>';
+}
+
+const SLOT_COLOR = { Sun: "#ffd43b", Shaded: "#7048a8", Behind: "#c9c5bd", Night: "#3b3b44" };
+function drawTimeline(slots) {
+  const W = 320, H = 46, bar = 26, sw = W / slots.length;
+  const rects = slots.map((s, i) => `<rect x="${(i * sw).toFixed(2)}" y="2" width="${(sw + 0.3).toFixed(2)}" height="${bar}" fill="${SLOT_COLOR[s]}"/>`).join("");
+  const ticks = [6, 9, 12, 15, 18].map((h) => {
+    const x = (h / 24) * W;
+    return `<line x1="${x}" x2="${x}" y1="${bar + 2}" y2="${bar + 6}" stroke="currentColor" opacity=".4"/><text x="${x}" y="${H - 2}" text-anchor="middle">${h}:00</text>`;
+  }).join("");
+  const win = `<rect x="${(9 / 24) * W}" y="1" width="${(6 / 24) * W}" height="${bar + 2}" fill="none" stroke="#e8590c" stroke-width="1.5" rx="2"/>`;
+  $("w-timeline").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Sun on the window through 21 December">${rects}${win}${ticks}</svg>`;
+}
+
+function drawHours(vals) {
+  const W = 320, H = 110, pad = 18, max = Math.max(...vals, 1), bw = (W - 4) / 12;
+  const bars = vals.map((v, i) => {
+    const h = (v / max) * (H - pad - 8);
+    return `<rect x="${i * bw + 3}" y="${H - pad - h}" width="${bw - 5}" height="${h}" rx="2"><title>${MONTHS[i]}: ${fmt(v, 1)} h a day</title></rect>` +
+      `<text x="${i * bw + bw / 2 + 1}" y="${H - 4}" text-anchor="middle">${MONTHS[i][0]}</text>`;
+  }).join("");
+  $("w-chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Sun hours per day by month">${bars}</svg>`;
+}
+
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
 // ---------- analysis ----------
 $("go").addEventListener("click", async () => {
@@ -314,7 +458,10 @@ function placeSun() {
 const qs = new URLSearchParams(location.search);
 if (qs.has("lat") && qs.has("lon")) {
   $("q").value = `${qs.get("lat")}, ${qs.get("lon")}`;
-  loadArea(+qs.get("lat"), +qs.get("lon")).then(() => { if (qs.has("analyse") && selected >= 0) $("go").click(); });
+  if (qs.get("mode") === "sun") setMode("sun");
+  loadArea(+qs.get("lat"), +qs.get("lon")).then(() => {
+    if (qs.has("analyse") && selected >= 0) $(mode === "sun" ? "go-sun" : "go").click();
+  });
 }
 
 // ---------- helpers ----------

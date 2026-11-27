@@ -13,24 +13,27 @@ use crate::osm::Building;
 pub const MIN_ALTITUDE: f64 = 2.0;
 
 pub struct Scene<'a> {
-    blockers: Vec<&'a Building>,
+    /// (index into the full building list, building)
+    blockers: Vec<(usize, &'a Building)>,
     max_h: f64,
 }
 
 impl<'a> Scene<'a> {
     /// Keeps only buildings that rise above `min_z` within reach of the
-    /// lowest traced sun, the only ones that can ever shade the roof.
+    /// lowest traced sun, the only ones that can ever shade points at or
+    /// above `min_z` near `centre`.
     pub fn for_roof(all: &'a [Building], centre: P2, min_z: f64, reach: f64) -> Self {
         let tan_min = MIN_ALTITUDE.to_radians().tan();
-        let blockers: Vec<&Building> = all
+        let blockers: Vec<(usize, &Building)> = all
             .iter()
-            .filter(|b| b.h > min_z)
-            .filter(|b| {
+            .enumerate()
+            .filter(|(_, b)| b.h > min_z)
+            .filter(|(_, b)| {
                 let d = bbox_distance(centre, b.bbox);
                 d <= reach && d * tan_min <= b.h - min_z
             })
             .collect();
-        let max_h = blockers.iter().map(|b| b.h).fold(0.0, f64::max);
+        let max_h = blockers.iter().map(|(_, b)| b.h).fold(0.0, f64::max);
         Self { blockers, max_h }
     }
 
@@ -40,10 +43,15 @@ impl<'a> Scene<'a> {
 
     /// True if the ray from `o` toward unit vector `d` (d[2] > 0) hits a building.
     pub fn blocked(&self, o: [f64; 3], d: [f64; 3]) -> bool {
+        self.first_blocker(o, d).is_some()
+    }
+
+    /// Index (into the full building list) of a building the ray hits, if any.
+    pub fn first_blocker(&self, o: [f64; 3], d: [f64; 3]) -> Option<usize> {
         if d[2] <= 0.0 || o[2] >= self.max_h {
-            return false;
+            return None;
         }
-        for b in &self.blockers {
+        for &(idx, b) in &self.blockers {
             if o[2] >= b.h {
                 continue;
             }
@@ -60,10 +68,10 @@ impl<'a> Scene<'a> {
                 continue;
             }
             if geo::segment_hits_poly(a, e, &b.poly) {
-                return true;
+                return Some(idx);
             }
         }
-        false
+        None
     }
 }
 

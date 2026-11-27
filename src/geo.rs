@@ -101,8 +101,8 @@ pub fn dist_to_edge(p: P2, poly: &[P2]) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
-/// Polygon area by the shoelace formula (always positive).
-pub fn area(poly: &[P2]) -> f64 {
+/// Signed shoelace area: positive when the ring runs counter-clockwise.
+pub fn signed_area(poly: &[P2]) -> f64 {
     let n = poly.len();
     let s: f64 = (0..n)
         .map(|i| {
@@ -110,7 +110,19 @@ pub fn area(poly: &[P2]) -> f64 {
             a[0] * b[1] - b[0] * a[1]
         })
         .sum();
-    s.abs() / 2.0
+    s / 2.0
+}
+
+/// Polygon area (always positive).
+pub fn area(poly: &[P2]) -> f64 {
+    signed_area(poly).abs()
+}
+
+/// Outward unit normal of edge a→b for a ring with the given winding.
+pub fn outward_normal(a: P2, b: P2, ccw: bool) -> P2 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+    if ccw { [dy / len, -dx / len] } else { [-dy / len, dx / len] }
 }
 
 #[cfg(test)]
