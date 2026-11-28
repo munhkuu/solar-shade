@@ -16,8 +16,32 @@ pub const USER_AGENT: &str = "solar-shade/0.1 (rooftop solar prototype)";
 /// Assumed storey height when only `building:levels` is known.
 const LEVEL_M: f64 = 3.0;
 
+/// Where a building's height came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeightSource {
+    /// Read from the map (`height` or `building:levels`).
+    Map,
+    /// Guessed from the building type because the map has nothing.
+    Guessed,
+    /// Set by the user (saved in heights.json, or a one-off override).
+    Corrected,
+}
+
+impl HeightSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeightSource::Map => "from the map",
+            HeightSource::Guessed => "guessed from building type",
+            HeightSource::Corrected => "corrected by you",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Building {
+    /// "way" or "relation": OSM ids are only unique within a type.
+    pub osm_type: String,
     pub osm_id: i64,
     /// Footprint in local metres (east, north), open ring.
     pub poly: Vec<P2>,
@@ -25,8 +49,14 @@ pub struct Building {
     pub min_h: f64,
     /// Roof height above ground, metres.
     pub h: f64,
-    /// True when the height was guessed instead of read from the map.
-    pub estimated: bool,
+    /// Where `h` came from right now.
+    pub height_source: HeightSource,
+    /// The height OpenStreetMap gave (or the guess), before any correction.
+    pub map_h: f64,
+    /// `Map` or `Guessed`: where `map_h` came from.
+    pub map_source: HeightSource,
+    /// The saved correction in use, if any.
+    pub correction: Option<crate::heights::Correction>,
     pub kind: String,
     pub name: Option<String>,
     #[serde(skip)]
@@ -36,7 +66,39 @@ pub struct Building {
 impl Building {
     pub fn new(osm_id: i64, poly: Vec<P2>, min_h: f64, h: f64) -> Self {
         let bbox = geo::bbox(&poly);
-        Self { osm_id, poly, min_h, h, estimated: false, kind: "yes".into(), name: None, bbox }
+        Self {
+            osm_type: "way".into(),
+            osm_id,
+            poly,
+            min_h,
+            h,
+            height_source: HeightSource::Map,
+            map_h: h,
+            map_source: HeightSource::Map,
+            correction: None,
+            kind: "yes".into(),
+            name: None,
+            bbox,
+        }
+    }
+
+    /// Key in heights.json, OSM style: "way/123" or "relation/456".
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.osm_type, self.osm_id)
+    }
+
+    pub fn guessed(&self) -> bool {
+        self.height_source == HeightSource::Guessed
+    }
+
+    /// One-off height for a single analysis (not saved). No-op if unchanged.
+    pub fn override_height(&mut self, h: f64) {
+        let h = h.max(self.min_h + 0.5);
+        if (h - self.h).abs() > 0.05 {
+            self.h = h;
+            self.height_source = HeightSource::Corrected;
+            self.correction = None;
+        }
     }
 }
 
@@ -162,7 +224,11 @@ fn parse(data: OverpassResp, proj: Projection) -> Vec<Building> {
                 continue;
             }
             let mut b = Building::new(el.id, poly, min_h, h);
-            b.estimated = estimated;
+            b.osm_type = el.kind.clone();
+            if estimated {
+                b.height_source = HeightSource::Guessed;
+                b.map_source = HeightSource::Guessed;
+            }
             b.kind = el.tags.get("building").cloned().unwrap_or_default();
             b.name = el.tags.get("name").cloned();
             out.push(b);
@@ -226,5 +292,19 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].poly.len(), 3);
         assert_eq!(b[0].h, 10.0);
+        assert_eq!(b[0].key(), "way/7");
+        assert_eq!(b[0].height_source, HeightSource::Map);
+    }
+
+    #[test]
+    fn untagged_height_is_guessed() {
+        let json = r#"{"elements":[{"type":"relation","id":9,"tags":{"building":"house"},
+          "members":[{"role":"outer","geometry":[{"lat":47.9,"lon":106.9},{"lat":47.9001,"lon":106.9},
+                      {"lat":47.9001,"lon":106.9002},{"lat":47.9,"lon":106.9}]}]}]}"#;
+        let data: OverpassResp = serde_json::from_str(json).unwrap();
+        let b = parse(data, Projection::new(47.9, 106.9));
+        assert_eq!(b[0].key(), "relation/9");
+        assert_eq!(b[0].height_source, HeightSource::Guessed);
+        assert_eq!(b[0].map_source, HeightSource::Guessed);
     }
 }

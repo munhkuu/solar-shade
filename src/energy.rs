@@ -12,7 +12,7 @@
 
 use crate::climate::Climate;
 use crate::geo::{self, P2};
-use crate::osm::Building;
+use crate::osm::{Building, HeightSource};
 use crate::shade::{MIN_ALTITUDE, Scene, sky_samples};
 use crate::sun;
 use rayon::prelude::*;
@@ -162,6 +162,11 @@ pub struct Report {
     pub horizontal_kwh_m2: f64,
     pub packing: f64,
     pub blockers: usize,
+    /// Of those, how many have guessed heights (worth checking).
+    pub blockers_guessed: usize,
+    /// Height used for this roof and where it came from.
+    pub height_m: f64,
+    pub height_source: HeightSource,
     pub climate_source: String,
     pub millis: u128,
 }
@@ -284,6 +289,9 @@ pub fn analyze_roof(
         horizontal_kwh_m2: days.iter().zip(DAYS).map(|(d, n)| d.global_wh * n / 1000.0).sum(),
         packing,
         blockers: scene.blocker_count(),
+        blockers_guessed: scene.guessed_count(roof_idx),
+        height_m: roof.h,
+        height_source: roof.height_source,
         climate_source: climate.source.clone(),
         millis: t_start.elapsed().as_millis(),
         cells,

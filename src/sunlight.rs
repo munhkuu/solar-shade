@@ -11,7 +11,7 @@
 //! about 2 minutes in late December, is ignored).
 
 use crate::geo::{self, P2};
-use crate::osm::Building;
+use crate::osm::{Building, HeightSource};
 use crate::shade::{Scene, sky_samples};
 use crate::sun;
 use rayon::prelude::*;
@@ -124,6 +124,11 @@ pub fn winter_stats(s: &[Slot]) -> WinterStats {
 }
 
 fn floor_layout(b: &Building) -> (u32, f64) {
+    // Floors the user entered win over the 3 m rule, if they still fit the height.
+    if let Some(f) = b.correction.as_ref().filter(|c| (c.height - b.h).abs() < 0.05).and_then(|c| c.floors) {
+        let f = f.max(1);
+        return (f, (b.h - b.min_h) / f as f64);
+    }
     let floors = (((b.h - b.min_h) / 3.0).round() as u32).max(1);
     (floors, (b.h - b.min_h) / floors as f64)
 }
@@ -203,6 +208,10 @@ pub struct FacadeReport {
     pub mean_winter_h: f64,
     pub spacing_m: f64,
     pub blockers: usize,
+    /// Of those, how many have guessed heights (worth checking).
+    pub blockers_guessed: usize,
+    pub height_m: f64,
+    pub height_source: HeightSource,
     pub millis: u128,
 }
 
@@ -267,6 +276,9 @@ pub fn analyze_facade(buildings: &[Building], idx: usize, lat: f64, lon: f64) ->
         floor_h,
         spacing_m: spacing,
         blockers: scene.blocker_count(),
+        blockers_guessed: scene.guessed_count(idx),
+        height_m: b.h,
+        height_source: b.height_source,
         millis: t0.elapsed().as_millis(),
         points,
     }
@@ -278,6 +290,7 @@ pub struct Blocker {
     pub name: Option<String>,
     pub kind: String,
     pub height: f64,
+    pub height_source: HeightSource,
     pub distance_m: f64,
     /// Hours of sun this building takes from the window over a year.
     pub hours_per_year: f64,
@@ -299,9 +312,13 @@ pub struct WindowReport {
     /// Share of the sky in front of the window not hidden by buildings.
     pub sky_view_pct: f64,
     pub blockers: Vec<Blocker>,
+    /// Height of the building the window is on, and where it came from.
+    pub height_m: Option<f64>,
+    pub height_source: Option<HeightSource>,
 }
 
-pub fn analyze_window(buildings: &[Building], w: Window, lat: f64, lon: f64) -> WindowReport {
+/// `owner` is the index of the building the window is on, if it is one of `buildings`.
+pub fn analyze_window(buildings: &[Building], owner: Option<usize>, w: Window, lat: f64, lon: f64) -> WindowReport {
     let scene = Scene::for_roof(buildings, [w.o[0], w.o[1]], w.o[2], 800.0);
     let winter_timeline = slots(&scene, &w, &DaySun::new(lat, lon, 12, 21));
 
@@ -334,6 +351,7 @@ pub fn analyze_window(buildings: &[Building], w: Window, lat: f64, lon: f64) -> 
                 name: b.name.clone(),
                 kind: b.kind.clone(),
                 height: b.h,
+                height_source: b.height_source,
                 distance_m: geo::dist_to_edge([w.o[0], w.o[1]], &b.poly),
                 hours_per_year: h,
             }
@@ -353,6 +371,8 @@ pub fn analyze_window(buildings: &[Building], w: Window, lat: f64, lon: f64) -> 
         winter_timeline,
         sky_view_pct: if sky.is_empty() { 0.0 } else { open as f64 / sky.len() as f64 * 100.0 },
         blockers,
+        height_m: owner.map(|i| buildings[i].h),
+        height_source: owner.map(|i| buildings[i].height_source),
     }
 }
 
@@ -391,7 +411,7 @@ mod tests {
 
     #[test]
     fn open_south_window_gets_winter_sun() {
-        let r = analyze_window(&[], win([0.0, -1.0], 4.5), UB.0, UB.1);
+        let r = analyze_window(&[], None, win([0.0, -1.0], 4.5), UB.0, UB.1);
         // Dec 21 at 48°N: ~8.3 h of daylight, all of it in the southern half of the sky.
         assert!(r.winter.total_h > 7.5 && r.winter.total_h < 9.0, "{:?}", r.winter);
         assert!(r.winter.passes);
@@ -400,7 +420,7 @@ mod tests {
 
     #[test]
     fn north_window_gets_no_winter_sun() {
-        let r = analyze_window(&[], win([0.0, 1.0], 4.5), UB.0, UB.1);
+        let r = analyze_window(&[], None, win([0.0, 1.0], 4.5), UB.0, UB.1);
         assert_eq!(r.winter.total_h, 0.0);
         assert!(!r.winter.passes);
         // ...but it does get early-morning and evening sun in summer.
@@ -410,7 +430,7 @@ mod tests {
     #[test]
     fn tower_to_the_south_blocks_low_floor() {
         let tower = vec![rect(-40.0, -45.0, 40.0, -25.0, 50.0)];
-        let low = analyze_window(&tower, win([0.0, -1.0], 1.5), UB.0, UB.1);
+        let low = analyze_window(&tower, None, win([0.0, -1.0], 1.5), UB.0, UB.1);
         assert!(!low.winter.passes, "{:?}", low.winter);
         assert_eq!(low.blockers.first().map(|b| b.index), Some(0));
         assert!(low.sky_view_pct < 90.0);
@@ -438,6 +458,34 @@ mod tests {
             "{:?}",
             r.floors.iter().map(|f| f.mean_winter_h).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn saved_floors_set_the_floor_count() {
+        use crate::heights::{Correction, set};
+        let mut b = rect(0.0, 0.0, 20.0, 10.0, 9.0);
+        assert_eq!(floor_layout(&b).0, 3);
+        // The user says it is 4 floors of 4.5 m (an old Soviet-era block).
+        let c = Correction { height: 18.0, date: String::new(), source: "user".into(), floors: Some(4), note: None };
+        set(&mut b, Some(&c));
+        assert_eq!(floor_layout(&b), (4, 4.5));
+        assert_eq!(b.height_source, HeightSource::Corrected);
+        // A later one-off override that changes the height falls back to 3 m floors.
+        b.override_height(30.0);
+        assert_eq!(floor_layout(&b).0, 10);
+    }
+
+    #[test]
+    fn reports_carry_height_source() {
+        let mut tower = rect(-10.0, -40.0, 40.0, -20.0, 50.0);
+        tower.height_source = HeightSource::Guessed;
+        let bs = vec![rect(0.0, 0.0, 30.0, 12.0, 15.0), tower];
+        let f = analyze_facade(&bs, 0, UB.0, UB.1);
+        assert_eq!((f.height_m, f.height_source, f.blockers_guessed), (15.0, HeightSource::Map, 1));
+        let w = window_at(&bs[0], [15.0, 0.0], 1.5); // ground floor, middle of the south wall
+        let w = analyze_window(&bs, Some(0), w, UB.0, UB.1);
+        assert_eq!(w.height_source, Some(HeightSource::Map));
+        assert_eq!(w.blockers[0].height_source, HeightSource::Guessed);
     }
 
     #[test]

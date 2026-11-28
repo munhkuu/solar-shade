@@ -2,6 +2,7 @@
 
 use crate::climate::{self, Climate};
 use crate::energy::{self, Params};
+use crate::heights;
 use crate::osm::{self, Building, USER_AGENT};
 use crate::sunlight;
 use anyhow::Result;
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct Area {
     pub lat: f64,
     pub lon: f64,
@@ -22,7 +24,8 @@ pub struct Area {
     pub climate: Climate,
 }
 
-/// Downloads buildings and climate for an area at the same time.
+/// Downloads buildings and climate for an area at the same time, then applies
+/// the user's saved height corrections.
 pub async fn load_area(client: &reqwest::Client, lat: f64, lon: f64, radius: f64) -> Result<Area> {
     let (buildings, climate) =
         tokio::join!(osm::fetch_buildings(client, lat, lon, radius), climate::fetch(client, lat, lon));
@@ -30,7 +33,9 @@ pub async fn load_area(client: &reqwest::Client, lat: f64, lon: f64, radius: f64
         eprintln!("climate: {e:#}; using fallback");
         Climate::fallback()
     });
-    Ok(Area { lat, lon, buildings: buildings?, climate })
+    let mut buildings = buildings?;
+    heights::apply_saved(&mut buildings, &heights::default_path());
+    Ok(Area { lat, lon, buildings, climate })
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -44,6 +49,8 @@ pub fn http_client() -> reqwest::Client {
 struct AppState {
     client: reqwest::Client,
     areas: Mutex<HashMap<String, Arc<Area>>>,
+    /// Serialises writes to heights.json.
+    heights_file: Mutex<std::path::PathBuf>,
 }
 
 type Shared = Arc<AppState>;
@@ -63,7 +70,11 @@ impl From<anyhow::Error> for ApiError {
 }
 
 pub async fn serve(port: u16) -> Result<()> {
-    let state = Arc::new(AppState { client: http_client(), areas: Mutex::new(HashMap::new()) });
+    let state = Arc::new(AppState {
+        client: http_client(),
+        areas: Mutex::new(HashMap::new()),
+        heights_file: Mutex::new(heights::default_path()),
+    });
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
         .route(
@@ -76,6 +87,7 @@ pub async fn serve(port: u16) -> Result<()> {
         .route("/api/sunpath", get(sunpath))
         .route("/api/facade", post(facade))
         .route("/api/window", post(window))
+        .route("/api/height", post(save_height))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("solar-shade running at http://localhost:{port}  (Ctrl+C to stop)");
@@ -159,7 +171,7 @@ async fn roof(State(s): State<Shared>, Json(r): Json<RoofReq>) -> Result<Json<Va
     let report = tokio::task::spawn_blocking(move || {
         let mut buildings = area.buildings.clone();
         if let Some(h) = r.height.filter(|h| *h > 0.5 && *h < 1000.0) {
-            buildings[r.building].h = h;
+            buildings[r.building].override_height(h);
         }
         energy::analyze_roof(&buildings, r.building, area.lat, area.lon, &area.climate, &p)
     })
@@ -204,7 +216,7 @@ fn prepare(s: &AppState, r: &FacadeReq) -> Result<(Arc<Area>, Vec<Building>), Ap
     }
     let mut buildings = area.buildings.clone();
     if let Some(h) = r.height.filter(|h| *h > 0.5 && *h < 1000.0) {
-        buildings[r.building].h = h.max(buildings[r.building].min_h + 0.5);
+        buildings[r.building].override_height(h);
     }
     Ok((area, buildings))
 }
@@ -226,9 +238,77 @@ async fn window(State(s): State<Shared>, Json(r): Json<FacadeReq>) -> Result<Jso
     };
     let report = tokio::task::spawn_blocking(move || {
         let w = sunlight::window_at(&buildings[r.building], [x, y], z);
-        sunlight::analyze_window(&buildings, w, area.lat, area.lon)
+        sunlight::analyze_window(&buildings, Some(r.building), w, area.lat, area.lon)
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!(report)))
+}
+
+#[derive(Deserialize)]
+struct HeightReq {
+    area: String,
+    building: usize,
+    /// Give exactly one of: `height` (m), `floors` (+ optional `floor_h`),
+    /// `copy_from` (index of another building), or `reset: true`.
+    height: Option<f64>,
+    floors: Option<u32>,
+    floor_h: Option<f64>,
+    copy_from: Option<usize>,
+    #[serde(default)]
+    reset: bool,
+}
+
+/// Saves (or forgets) a height correction and updates every loaded area.
+async fn save_height(State(s): State<Shared>, Json(r): Json<HeightReq>) -> Result<Json<Value>, ApiError> {
+    let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, m);
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    let target = area.buildings.get(r.building).ok_or_else(|| bad("no such building".into()))?;
+    let key = target.key();
+
+    let given = [r.height.is_some(), r.floors.is_some(), r.copy_from.is_some(), r.reset];
+    if given.iter().filter(|g| **g).count() != 1 {
+        return Err(bad("give one of height, floors, copy_from or reset".into()));
+    }
+    let correction = if r.reset {
+        None
+    } else {
+        let input = match (r.height, r.floors, r.copy_from) {
+            (Some(h), _, _) => heights::Input::Metres(h),
+            (_, Some(floors), _) => heights::Input::Floors {
+                floors,
+                floor_h: r.floor_h.unwrap_or(heights::DEFAULT_FLOOR_M),
+            },
+            (_, _, Some(i)) => heights::Input::CopyFrom(
+                area.buildings.get(i).ok_or_else(|| bad("no such building to copy from".into()))?,
+            ),
+            _ => unreachable!(),
+        };
+        Some(heights::resolve(target, input, heights::now_utc()).map_err(|e| bad(format!("{e:#}")))?)
+    };
+
+    // Write the file, then patch every cached area holding this building.
+    let path = s.heights_file.lock().unwrap();
+    match &correction {
+        Some(c) => heights::upsert(&path, &key, c.clone()).map(|_| ()),
+        None => heights::remove(&path, &key).map(|_| ()),
+    }
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e:#}")))?;
+    let mut areas = s.areas.lock().unwrap();
+    for a in areas.values_mut() {
+        if a.buildings.iter().any(|b| b.key() == key) {
+            let a = Arc::make_mut(a);
+            for b in a.buildings.iter_mut().filter(|b| b.key() == key) {
+                heights::set(b, correction.as_ref());
+            }
+        }
+    }
+    let updated = areas.get(&r.area).map(|a| a.buildings[r.building].clone());
+    Ok(Json(json!({ "building": updated, "saved_to": path.display().to_string() })))
 }

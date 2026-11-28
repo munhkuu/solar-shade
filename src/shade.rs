@@ -41,6 +41,11 @@ impl<'a> Scene<'a> {
         self.blockers.len()
     }
 
+    /// How many possible shaders (other than building `skip`) have guessed heights.
+    pub fn guessed_count(&self, skip: usize) -> usize {
+        self.blockers.iter().filter(|(i, b)| *i != skip && b.guessed()).count()
+    }
+
     /// True if the ray from `o` toward unit vector `d` (d[2] > 0) hits a building.
     pub fn blocked(&self, o: [f64; 3], d: [f64; 3]) -> bool {
         self.first_blocker(o, d).is_some()

@@ -44,6 +44,20 @@
   .badge { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 99px;
     background: var(--chip); color: var(--warn); margin-left: 6px; }
   .bname { font-weight: 600; }
+  .hbox { border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px 10px; margin: 10px 0 0; }
+  .hbox legend { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px; }
+  .grid3 { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 0 8px; }
+  .grid3 label { margin-top: 2px; }
+  button.wide { width: 100%; margin-top: 10px; min-height: 44px; white-space: normal; }
+  button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .src { display: inline-block; font-weight: 600; font-size: 11px; padding: 1px 7px; border-radius: 99px;
+    margin-left: 4px; text-transform: none; letter-spacing: 0; }
+  .src.map { background: var(--chip); color: var(--muted); }
+  .src.guessed { background: #e6def7; color: #5f3dc4; }
+  .src.corrected { background: #d3f0e4; color: #0b7a4b; }
+  .link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font-size: 12px; }
+  .tag { font-size: 11px; color: #5f3dc4; }
+  main.picking canvas { cursor: crosshair; }
   .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 4px 0 10px; }
   .kpi { background: var(--bg); border-radius: 10px; padding: 10px; }
   .kpi b { display: block; font-size: 20px; letter-spacing: -0.02em; }
@@ -123,8 +137,18 @@
       <div class="step" id="step2">2 · Click a roof</div>
       <div id="sel" class="note">No building selected yet.</div>
       <div id="sel-form" hidden>
+        <fieldset class="hbox" aria-describedby="height-note">
+          <legend>Height <span id="hsrc" class="src"></span></legend>
+          <div class="grid3">
+            <div><label for="height">Metres</label><input id="height" type="number" min="1" max="999" step="0.5" inputmode="decimal"></div>
+            <div><label for="floors">or floors</label><input id="floors" type="number" min="1" max="300" step="1" inputmode="numeric"></div>
+            <div><label for="floor-h">× m per floor</label><input id="floor-h" type="number" min="2" max="8" step="0.1" value="3" inputmode="decimal"></div>
+          </div>
+          <button id="copy-h" type="button" class="wide" aria-pressed="false">Copy height from a neighbour</button>
+          <p class="note" id="height-note"></p>
+          <div id="height-status" class="status" aria-live="polite"></div>
+        </fieldset>
         <div class="grid2">
-          <div><label for="height">Building height (m)</label><input id="height" type="number" min="1" max="600" step="0.5"></div>
           <div class="solar-only"><label for="tilt">Panel tilt (°)</label><input id="tilt" type="number" min="0" max="90" value="35"></div>
           <div class="solar-only"><label for="azimuth">Panels face</label>
             <select id="azimuth">
@@ -134,7 +158,6 @@
             </select></div>
           <div class="solar-only"><label for="watts">Panel size (W)</label><input id="watts" type="number" min="100" max="800" value="450"></div>
         </div>
-        <p class="note" id="height-note"></p>
       </div>
     </section>
 
@@ -151,6 +174,7 @@
         <div class="legend"></div>
         <div class="legend-l"><span>0 h sun on 21 Dec</span><span>6 h+</span></div>
         <table class="floors" id="s-floors"></table>
+        <p class="note" id="s-height"></p>
       </div>
       <div id="win-out" hidden>
         <div class="step" style="margin-top:14px">One window</div>
@@ -167,6 +191,7 @@
         <div class="note" style="margin-top:10px">Average daily sun hours by month</div>
         <div id="w-chart"></div>
         <div id="w-blockers"></div>
+        <p class="note" id="w-height"></p>
       </div>
       <p class="note" id="sun-method">Standard used: Korean courts' 일조권 line. On the winter solstice a window needs 2 hours of unbroken sun between 09:00 and 15:00, or 4 hours in total between 08:00 and 16:00. Trees and balconies are not modelled.</p>
     </section>

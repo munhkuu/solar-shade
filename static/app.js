@@ -87,6 +87,10 @@ function clearOverlays() {
 const matOk = new THREE.MeshStandardMaterial({ color: 0xd9d4cc, roughness: 0.9 });
 const matEst = new THREE.MeshStandardMaterial({ color: 0xc9c0e0, roughness: 0.9 });
 const matSel = new THREE.MeshStandardMaterial({ color: 0xff8a3d, roughness: 0.7 });
+const matFix = new THREE.MeshStandardMaterial({ color: 0xa8dcc6, roughness: 0.9 });
+const matFor = (b) => ({ guessed: matEst, corrected: matFix })[b.height_source] || matOk;
+const SRC_LABEL = { map: "from the map", guessed: "guessed", corrected: "corrected by you" };
+const srcTag = (b) => b.height_source === "guessed" ? ' <span class="tag">(height guessed)</span>' : "";
 
 // ---------- loading an area ----------
 $("search").addEventListener("submit", async (e) => {
@@ -120,13 +124,27 @@ async function loadArea(lat, lon) {
     return status("load-status", err.message, true);
   }
   if (!area.buildings.length) return status("load-status", "No buildings mapped here. Try a spot nearby.", true);
-  const est = area.buildings.filter((b) => b.estimated).length;
-  status("load-status", `${area.buildings.length} buildings loaded` +
-    (est ? `, ${est} with guessed heights (purple)` : "") + ".");
+  loadSummary();
   history.replaceState(null, "", `?lat=${lat}&lon=${lon}${mode === "sun" ? "&mode=sun" : ""}`);
   buildScene();
   select(pickCentre(), true);
   await loadSunPath();
+}
+
+function loadSummary() {
+  const n = (s) => area.buildings.filter((b) => b.height_source === s).length;
+  const est = n("guessed"), fix = n("corrected");
+  status("load-status", `${area.buildings.length} buildings loaded` +
+    (est ? `, ${est} with guessed heights (purple)` : "") +
+    (fix ? `, ${fix} you corrected (green)` : "") + ".");
+}
+
+function extrude(b) {
+  const shape = new THREE.Shape(b.poly.map(([x, y]) => new THREE.Vector2(x, y)));
+  const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(0.5, b.h - b.min_h), bevelEnabled: false });
+  g.rotateX(-Math.PI / 2);
+  g.translate(0, b.min_h, 0);
+  return g;
 }
 
 function buildScene() {
@@ -137,11 +155,7 @@ function buildScene() {
   const proj = projection(area.lat, area.lon);
   addGround(proj, area.radius + 150);
   area.buildings.forEach((b, i) => {
-    const shape = new THREE.Shape(b.poly.map(([x, y]) => new THREE.Vector2(x, y)));
-    const g = new THREE.ExtrudeGeometry(shape, { depth: b.h - b.min_h, bevelEnabled: false });
-    g.rotateX(-Math.PI / 2);
-    g.translate(0, b.min_h, 0);
-    const mesh = new THREE.Mesh(g, b.estimated ? matEst : matOk);
+    const mesh = new THREE.Mesh(extrude(b), matFor(b));
     mesh.castShadow = mesh.receiveShadow = true;
     mesh.userData.idx = i;
     world.add(mesh);
@@ -210,6 +224,7 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   const hit = ray.intersectObjects(meshes)[0];
   if (!hit) return;
   const idx = hit.object.userData.idx;
+  if (picking) return copyFrom(idx);
   const wall = hit.face && Math.abs(hit.face.normal.y) < 0.3;
   if (mode === "sun" && idx === selected && wall) return analyseWindow(hit.point);
   select(idx);
@@ -218,19 +233,18 @@ renderer.domElement.addEventListener("pointerup", (e) => {
 
 function select(i, fly = false) {
   if (i < 0) return;
-  if (selected >= 0) meshes[selected].material = area.buildings[selected].estimated ? matEst : matOk;
+  stopPicking();
+  if (selected >= 0) meshes[selected].material = matFor(area.buildings[selected]);
   selected = i;
   meshes[i].material = matSel;
   clearOverlays();
+  status("height-status", "");
   $("go-sun").disabled = false;
   const b = area.buildings[i];
-  $("sel").innerHTML = `<span class="bname"></span>${b.estimated ? '<span class="badge">height guessed</span>' : ""}`;
+  $("sel").innerHTML = `<span class="bname"></span>${b.height_source === "guessed" ? '<span class="badge">height guessed</span>' : ""}`;
   $("sel").querySelector(".bname").textContent = b.name || `Building (${b.kind || "unknown type"})`;
   $("sel-form").hidden = false;
-  $("height").value = b.h.toFixed(1);
-  $("height-note").textContent = b.estimated
-    ? "OpenStreetMap has no height for this building. Count the floors × 3 m and correct it for a real result."
-    : "Height from OpenStreetMap. Map data can be wrong, so check it if the 3D shape looks off.";
+  showHeight(b);
   $("go").disabled = false;
   const [cx, cy] = centroid(b);
   controls.target.copy(toThree(cx, cy, b.h / 2));
@@ -241,19 +255,111 @@ function select(i, fly = false) {
   }
 }
 
-// Redraw the chosen building at the corrected height.
+// ---------- fixing heights (all maths and saving happen in Rust: POST /api/height) ----------
+const floorH = () => parseFloat($("floor-h").value) || 3;
+$("floor-h").value = localStorage.getItem("floorH") || "3";
+
+function showHeight(b) {
+  $("height").value = b.h.toFixed(1);
+  const fl = b.correction?.floors ?? Math.max(1, Math.round((b.h - b.min_h) / floorH()));
+  $("floors").value = fl;
+  $("hsrc").className = `src ${b.height_source}`;
+  $("hsrc").textContent = SRC_LABEL[b.height_source];
+  const note = $("height-note");
+  if (b.height_source === "corrected" && b.correction) {
+    const when = new Date(b.correction.date).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+    note.innerHTML = `Saved ${esc(when)} (${esc(b.correction.note || "typed")}). Used every time this area loads. ` +
+      `Map: ${fmt(b.map_h, 1)} m (${SRC_LABEL[b.map_source]}). <button type="button" class="link" id="reset-h">Undo, use the map height</button>`;
+    $("reset-h").onclick = () => saveHeight({ reset: true }, "Back to the map height.");
+  } else if (b.height_source === "guessed") {
+    note.textContent = "OpenStreetMap has no height here, so this is a guess from the building type. Type the floors for a real result.";
+  } else {
+    note.textContent = "From OpenStreetMap, which can be wrong. If the 3D shape looks off, fix it here; it is saved for next time.";
+  }
+}
+
+async function saveHeight(change, done) {
+  if (selected < 0) return;
+  const i = selected;
+  status("height-status", "Saving…");
+  try {
+    const r = await api("/api/height", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ area: area.id, building: i, ...change }),
+    });
+    // The server also updated every other copy of this building (same OSM id).
+    area.buildings.forEach((b, k) => {
+      if (k !== i && b.osm_type === r.building.osm_type && b.osm_id === r.building.osm_id) {
+        area.buildings[k] = { ...b, ...r.building, poly: b.poly };
+        redraw(k);
+      }
+    });
+    area.buildings[i] = { ...area.buildings[i], ...r.building };
+    redraw(i);
+    showHeight(area.buildings[i]);
+    clearOverlays();
+    loadSummary();
+    status("height-status", done || `Saved ${fmt(r.building.h, 1)} m. It will be used whenever this area loads.`);
+  } catch (err) {
+    showHeight(area.buildings[i]);
+    status("height-status", err.message, true);
+  }
+}
+
+function redraw(k) {
+  meshes[k].geometry.dispose();
+  meshes[k].geometry = extrude(area.buildings[k]);
+  meshes[k].material = k === selected ? matSel : matFor(area.buildings[k]);
+}
+
 $("height").addEventListener("change", () => {
-  const h = parseFloat($("height").value);
-  if (selected < 0 || !(h > 0.5)) return;
-  const b = area.buildings[selected];
-  const shape = new THREE.Shape(b.poly.map(([x, y]) => new THREE.Vector2(x, y)));
-  const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(0.5, h - b.min_h), bevelEnabled: false });
-  g.rotateX(-Math.PI / 2);
-  g.translate(0, b.min_h, 0);
-  meshes[selected].geometry.dispose();
-  meshes[selected].geometry = g;
-  clearOverlays();
+  const h = parseFloat($("height").value.replace(",", "."));
+  if (h > 0) saveHeight({ height: h });
 });
+// Typing floors previews the metres; leaving the box (or Enter) saves.
+$("floors").addEventListener("input", () => {
+  const f = parseInt($("floors").value, 10), b = area?.buildings[selected];
+  if (b && f > 0) $("height").value = (b.min_h + f * floorH()).toFixed(1);
+});
+$("floors").addEventListener("change", () => {
+  const f = parseInt($("floors").value, 10);
+  if (f > 0) saveHeight({ floors: f, floor_h: floorH() });
+});
+$("floor-h").addEventListener("change", () => {
+  localStorage.setItem("floorH", String(floorH()));
+  const f = parseInt($("floors").value, 10);
+  if (f > 0 && selected >= 0) saveHeight({ floors: f, floor_h: floorH() });
+});
+
+// Copy from a neighbour: press the button, then click the other building.
+let picking = false;
+$("copy-h").addEventListener("click", () => (picking ? stopPicking() : startPicking()));
+addEventListener("keydown", (e) => { if (e.key === "Escape" && picking) { stopPicking(); status("height-status", ""); } });
+function startPicking() {
+  picking = true;
+  $("copy-h").setAttribute("aria-pressed", "true");
+  $("copy-h").textContent = "Now click the building to copy from (Esc to cancel)";
+  view.classList.add("picking");
+  $("hint").textContent = "Click the building whose height you want to copy";
+}
+function stopPicking() {
+  if (!picking) return;
+  picking = false;
+  $("copy-h").setAttribute("aria-pressed", "false");
+  $("copy-h").textContent = "Copy height from a neighbour";
+  view.classList.remove("picking");
+  if (area) $("hint").textContent = mode === "solar"
+    ? "Drag to orbit · scroll to zoom · click a roof"
+    : "Click a building, then any of its walls for one window";
+}
+function copyFrom(idx) {
+  if (idx === selected) return status("height-status", "That is the same building. Click a different one, or press Esc.", true);
+  const n = area.buildings[idx];
+  stopPicking();
+  const name = n.name || `the ${n.kind || "building"} next door`;
+  const warn = n.height_source === "guessed" ? " Careful: that building's height is only a guess too." : "";
+  saveHeight({ copy_from: idx }, `Copied ${fmt(n.h, 1)} m from ${name} (${SRC_LABEL[n.height_source]}). Saved.${warn}`);
+}
 
 // ---------- window sunlight ----------
 const sunBody = (extra = {}) => JSON.stringify({
@@ -296,6 +402,7 @@ function showFacade(r) {
   const rows = [...r.floors].reverse().map((f) =>
     `<tr><td>Floor ${f.floor}</td><td>${fmt(f.mean_winter_h, 1)} h</td><td>${fmt(f.pass_pct)}%</td></tr>`).join("");
   $("s-floors").innerHTML = `<tr><th>Floor</th><th>Sun on 21 Dec</th><th>Meets standard</th></tr>${rows}`;
+  $("s-height").textContent = heightLine(r);
 }
 
 const COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"];
@@ -328,11 +435,13 @@ function showWindow(r) {
   $("w-cont").textContent = `${fmt(w.continuous_9_15_h, 1)} h`;
   $("w-year").textContent = fmt(r.sun_hours_per_year);
   $("w-sky").textContent = `${fmt(r.sky_view_pct)}%`;
+  $("w-height").textContent = r.height_source
+    ? `This building's height: ${fmt(r.height_m, 1)} m (${SRC_LABEL[r.height_source]}).` : "";
   drawTimeline(r.winter_timeline);
   drawHours(r.monthly_h);
   $("w-blockers").innerHTML = r.blockers.length
     ? `<div class="note" style="margin-top:10px">What blocks the sun most (hours a year)</div><div class="blk">` +
-      r.blockers.map((k) => `<div><span>${esc(k.name || `Building (${k.kind || "unknown"})`)}, ${fmt(k.height)} m tall, ${fmt(k.distance_m)} m away</span><span>${fmt(k.hours_per_year)} h</span></div>`).join("") + "</div>"
+      r.blockers.map((k) => `<div><span>${esc(k.name || `Building (${k.kind || "unknown"})`)}, ${fmt(k.height)} m tall${srcTag(k)}, ${fmt(k.distance_m)} m away</span><span>${fmt(k.hours_per_year)} h</span></div>`).join("") + "</div>"
     : '<p class="note">No building blocks this window’s sun.</p>';
 }
 
@@ -415,11 +524,19 @@ function showReport(r) {
   $("k-shade").textContent = `${fmt(r.shade_loss_pct, 1)}%`;
   $("k-good").textContent = `${fmt(r.good_m2)} m²`;
   drawChart(r.monthly_kwh);
-  $("method").textContent =
+  $("method").textContent = heightLine(r) + " " +
     `Good area = spots losing ≤15% to shade, of ${fmt(r.roof_m2)} m² roof. Panels cover ${fmt(r.packing * 100)}% of it ` +
     `(tilted rows need gaps). ${fmt(r.blockers)} nearby buildings can shade this roof. Sunshine: ${r.climate_source}, ` +
     `${fmt(r.horizontal_kwh_m2)} kWh/m² a year on flat ground. Trees, chimneys and terrain are not modelled. ` +
     `This is an estimate, not an installer's quote.`;
+}
+
+// "Height 24 m (corrected by you). 2 of 9 buildings that can shade it have guessed heights: …"
+function heightLine(r) {
+  const g = r.blockers_guessed
+    ? ` ${fmt(r.blockers_guessed)} of the ${fmt(r.blockers)} buildings that can shade it have guessed heights (purple); fix those for a better result.`
+    : "";
+  return `Height used: ${fmt(r.height_m, 1)} m (${SRC_LABEL[r.height_source]}).${g}`;
 }
 
 function drawChart(vals) {

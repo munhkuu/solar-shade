@@ -3,6 +3,7 @@
 mod climate;
 mod energy;
 mod geo;
+mod heights;
 mod osm;
 mod server;
 mod shade;
@@ -42,6 +43,9 @@ enum Cmd {
         /// Override the building height, metres.
         #[arg(long)]
         height: Option<f64>,
+        /// Remember --height for this building (~/.cache/solar-shade/heights.json).
+        #[arg(long, requires = "height")]
+        save: bool,
     },
 }
 
@@ -49,15 +53,23 @@ enum Cmd {
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Serve { port } => server::serve(port).await,
-        Cmd::Analyze { lat, lon, radius, tilt, azimuth, height } => {
+        Cmd::Analyze { lat, lon, radius, tilt, azimuth, height, save } => {
             let client = server::http_client();
             let mut area = server::load_area(&client, lat, lon, radius).await?;
             let Some(idx) = pick_building(&area.buildings) else {
                 bail!("no buildings found within {radius} m");
             };
             if let Some(h) = height {
-                area.buildings[idx].h = h;
-                area.buildings[idx].estimated = false;
+                let b = &mut area.buildings[idx];
+                if save {
+                    let c = heights::resolve(b, heights::Input::Metres(h), heights::now_utc())?;
+                    let path = heights::default_path();
+                    heights::upsert(&path, &b.key(), c.clone())?;
+                    heights::set(b, Some(&c));
+                    println!("Saved     {} = {h} m in {}", b.key(), path.display());
+                } else {
+                    b.override_height(h);
+                }
             }
             let params = energy::Params { tilt, azimuth, ..Default::default() };
             let (b, c, p) = (area.buildings.clone(), area.climate.clone(), params.clone());
@@ -81,11 +93,20 @@ fn print_report(area: &server::Area, idx: usize, p: &energy::Params, r: &energy:
     let b = &area.buildings[idx];
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let name = b.name.as_deref().map(|n| format!(" \"{n}\"")).unwrap_or_default();
-    println!("Building  OSM {} ({}){name}", b.osm_id, b.kind);
-    let est = if b.estimated { "  (ESTIMATED from building type, check it, use --height)" } else { "" };
-    println!("Height    {:.1} m{est}", b.h);
+    println!("Building  OSM {} ({}){name}", b.key(), b.kind);
+    let src = match (&b.height_source, &b.correction) {
+        (osm::HeightSource::Guessed, _) => "GUESSED from building type, check it and use --height N --save".to_string(),
+        (osm::HeightSource::Corrected, Some(c)) => {
+            format!("corrected by you on {}, map says {:.1} m", &c.date[..10], b.map_h)
+        }
+        (s, _) => s.label().to_string(),
+    };
+    println!("Height    {:.1} m ({src})", b.h);
     println!("Roof      {:.0} m², {:.0} m² good for panels (≤15% shade loss)", r.roof_m2, r.good_m2);
     println!("Shade     {:.1}% average loss; {} nearby buildings can cast shadows", r.shade_loss_pct, r.blockers);
+    if r.blockers_guessed > 0 {
+        println!("          {} of them have guessed heights; fix them in the web viewer", r.blockers_guessed);
+    }
     println!(
         "Panels    {} × {:.0} W, {:.0}° tilt facing {:.0}° → {:.1} kWp (packing {:.0}%)",
         r.panels, p.panel_watts, p.tilt, p.azimuth, r.kwp, r.packing * 100.0
