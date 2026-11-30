@@ -52,6 +52,29 @@ From the CLI: `analyze --lat … --lon … --height 21 --save`. Reports say whic
 height was used and how many of the buildings that can shade the roof or window
 have guessed heights.
 
+## Event planner
+
+For outdoor events: which spots in the audience can see the stage, and which can
+read a screen. Draw a stage, the audience area, screens and obstacles (tents,
+light towers, trees), then press *Check the views*. Every square metre is
+coloured green (sees the stage well), amber (relies on a screen) or red (neither).
+
+- **Stage:** 9 sight lines per spot to performers 1 m above the deck. A spot sees it
+  well when half of them are clear and it's within the chosen distance (60 m by default).
+- **Screens:** readable within 60° of the screen's axis, up to 8× the image height
+  (the 4-6-8 rule of thumb) and no closer than about 1 m per mm of LED pixel pitch.
+  A screen only counts if it's within 60° of the direction to the stage, because
+  people face the stage.
+- **Suggest a screen spot:** tries spots every 5 m around the audience and every 12 m
+  inside it (delay towers) and picks the one that fixes the most red spots.
+- **Print layout sheet:** a top-down plan with the numbers, for the event team.
+
+Try it: `http://localhost:8080/?lat=47.9189&lon=106.9176&mode=venue&demo=1&suggest=1`
+(a demo layout on Sükhbaatar Square).
+
+Not modelled: people blocking each other, ground slope, sound. It's a planning aid,
+not a crowd-safety assessment.
+
 ## How it works
 
 1. Grid the roof at 1 m (0.6 m keep-clear strip along the edges).

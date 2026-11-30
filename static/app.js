@@ -62,6 +62,7 @@ let mode = "solar", facadeMesh = null, winMarker = null;
 const SUBTITLES = {
   solar: "How much solar power can this roof make, and what shades it?",
   sun: "How many hours of sun does each window get, and what blocks it?",
+  venue: "Where can the crowd see the stage and read the screens?",
 };
 document.querySelectorAll(".tabs button").forEach((t) => t.addEventListener("click", () => setMode(t.dataset.mode)));
 function setMode(m) {
@@ -70,13 +71,19 @@ function setMode(m) {
   $("sub").textContent = SUBTITLES[m];
   $("solar-sec").hidden = m !== "solar";
   $("sun-sec").hidden = m !== "sun";
+  $("venue-sec").hidden = m !== "venue";
+  $("sel-sec").hidden = m === "venue";
   document.querySelectorAll(".solar-only").forEach((e) => (e.hidden = m !== "solar"));
   $("step2").textContent = m === "solar" ? "2 · Click a roof" : "2 · Click a building";
   clearOverlays();
-  if (area) $("hint").textContent = m === "solar"
-    ? "Drag to orbit · scroll to zoom · click a roof"
-    : "Click a building, then any of its walls for one window";
+  if (area) $("hint").textContent = HINTS[m];
+  document.dispatchEvent(new CustomEvent("ss:mode", { detail: m }));
 }
+const HINTS = {
+  solar: "Drag to orbit · scroll to zoom · click a roof",
+  sun: "Click a building, then any of its walls for one window",
+  venue: "Pick a tool on the left, then click the ground",
+};
 
 function clearOverlays() {
   for (const o of [heat, facadeMesh, winMarker]) if (o) world.remove(o);
@@ -125,9 +132,9 @@ async function loadArea(lat, lon) {
   }
   if (!area.buildings.length) return status("load-status", "No buildings mapped here. Try a spot nearby.", true);
   loadSummary();
-  history.replaceState(null, "", `?lat=${lat}&lon=${lon}${mode === "sun" ? "&mode=sun" : ""}`);
+  history.replaceState(null, "", `?lat=${lat}&lon=${lon}${mode !== "solar" ? `&mode=${mode}` : ""}`);
   buildScene();
-  select(pickCentre(), true);
+  if (mode !== "venue") select(pickCentre(), true);
   await loadSunPath();
 }
 
@@ -164,9 +171,8 @@ function buildScene() {
   const r = area.radius;
   Object.assign(sunLight.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: 1, far: 3000 });
   sunLight.shadow.camera.updateProjectionMatrix();
-  $("hint").textContent = mode === "solar"
-    ? "Drag to orbit · scroll to zoom · click a roof"
-    : "Click a building, then any of its walls for one window";
+  document.dispatchEvent(new CustomEvent("ss:area"));
+  $("hint").textContent = HINTS[mode];
 }
 
 // OpenStreetMap tiles laid flat as the ground.
@@ -217,6 +223,7 @@ const ray = new THREE.Raycaster();
 let downAt = null;
 renderer.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
 renderer.domElement.addEventListener("pointerup", (e) => {
+  if (mode === "venue") return; // the event planner (venue.js) handles its own clicks
   if (!area || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5) return;
   const rect = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -575,11 +582,18 @@ function placeSun() {
 const qs = new URLSearchParams(location.search);
 if (qs.has("lat") && qs.has("lon")) {
   $("q").value = `${qs.get("lat")}, ${qs.get("lon")}`;
-  if (qs.get("mode") === "sun") setMode("sun");
+  if (["sun", "venue"].includes(qs.get("mode"))) setMode(qs.get("mode"));
   loadArea(+qs.get("lat"), +qs.get("lon")).then(() => {
     if (qs.has("analyse") && selected >= 0) $(mode === "sun" ? "go-sun" : "go").click();
   });
 }
+
+// Shared with the other tool modules (venue.js).
+window.solarShade = {
+  THREE, scene, world, camera, renderer, controls, toThree, api, status, fmt, MONTHS,
+  get area() { return area; },
+  get mode() { return mode; },
+};
 
 // ---------- helpers ----------
 async function api(url, opts) {

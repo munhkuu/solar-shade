@@ -9,6 +9,7 @@ mod server;
 mod shade;
 mod sun;
 mod sunlight;
+mod venue;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};

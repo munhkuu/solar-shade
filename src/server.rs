@@ -5,6 +5,7 @@ use crate::energy::{self, Params};
 use crate::heights;
 use crate::osm::{self, Building, USER_AGENT};
 use crate::sunlight;
+use crate::venue;
 use anyhow::Result;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -88,6 +89,11 @@ pub async fn serve(port: u16) -> Result<()> {
         .route("/api/facade", post(facade))
         .route("/api/window", post(window))
         .route("/api/height", post(save_height))
+        .route("/api/venue", post(venue_plan))
+        .route(
+            "/venue.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../static/venue.js")) }),
+        )
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("solar-shade running at http://localhost:{port}  (Ctrl+C to stop)");
@@ -311,4 +317,28 @@ async fn save_height(State(s): State<Shared>, Json(r): Json<HeightReq>) -> Resul
     }
     let updated = areas.get(&r.area).map(|a| a.buildings[r.building].clone());
     Ok(Json(json!({ "building": updated, "saved_to": path.display().to_string() })))
+}
+
+#[derive(Deserialize)]
+struct VenueReq {
+    area: String,
+    #[serde(flatten)]
+    plan: venue::Plan,
+}
+
+async fn venue_plan(State(s): State<Shared>, Json(r): Json<VenueReq>) -> Result<Json<Value>, ApiError> {
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    if r.plan.audience.len() < 3 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "draw the audience area first (at least 3 points)".into()));
+    }
+    let report = tokio::task::spawn_blocking(move || venue::analyze(&area.buildings, &r.plan))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(report)))
 }

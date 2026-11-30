@@ -16,6 +16,7 @@
       --warn: #f2b45b; --chip: #2a2a2e; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
     font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   #app { display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
@@ -80,9 +81,9 @@
     background: var(--panel); padding: 1px 6px; border-radius: 4px; opacity: .85; }
   #attr a { color: inherit; }
   input[type=range] { width: 100%; accent-color: var(--accent); }
-  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--chip);
+  .tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; background: var(--chip);
     padding: 4px; border-radius: 10px; margin-bottom: 14px; }
-  .tabs button { border: 0; background: transparent; padding: 7px; font-weight: 500; color: var(--muted); }
+  .tabs button { border: 0; background: transparent; padding: 6px 4px; font-weight: 500; color: var(--muted); white-space: normal; line-height: 1.2; font-size: 13px; }
   .tabs button[aria-selected=true] { background: var(--panel); color: var(--ink);
     box-shadow: 0 1px 3px rgba(0,0,0,.12); }
   .yes { color: #2f9e44; font-weight: 600; } .no { color: #e03131; font-weight: 600; }
@@ -100,6 +101,22 @@
   .blk { margin-top: 10px; font-size: 13px; }
   .blk div { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--line); }
   .blk span:last-child { color: var(--muted); white-space: nowrap; }
+  .tools { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .tools button { padding: 8px 6px; font-size: 13px; }
+  .tools button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .v-key { font-size: 12px; color: var(--muted); display: flex; gap: 4px 12px; align-items: center; flex-wrap: wrap; }
+  .k.good { background: #12b886; } .k.scr { background: #fab005; } .k.poor { background: #d6336c; }
+  .edit { background: var(--bg); border-radius: 10px; padding: 4px 10px 10px; margin-top: 10px; }
+  .edit .row { justify-content: space-between; margin-top: 8px; }
+  #v-sheet { display: none; }
+  @media print {
+    #app { display: none !important; }
+    #v-sheet { display: block; color: #000; background: #fff; font-size: 12pt; }
+    #v-sheet img { width: 100%; border: 1px solid #ccc; }
+    #v-sheet table { border-collapse: collapse; width: 100%; margin-top: 8pt; }
+    #v-sheet td, #v-sheet th { border-bottom: 1px solid #ccc; padding: 3pt 4pt; text-align: left; }
+    @page { size: A4; margin: 14mm; }
+  }
   @media (max-width: 760px) {
     #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
     main { order: -1; height: 55vh; }
@@ -121,6 +138,7 @@
     <div class="tabs" role="tablist">
       <button role="tab" data-mode="solar" aria-selected="true">Roof solar</button>
       <button role="tab" data-mode="sun" aria-selected="false">Window sunlight</button>
+      <button role="tab" data-mode="venue" aria-selected="false">Event planner</button>
     </div>
 
     <section>
@@ -133,7 +151,7 @@
       <div id="load-status" class="status"></div>
     </section>
 
-    <section>
+    <section id="sel-sec">
       <div class="step" id="step2">2 · Click a roof</div>
       <div id="sel" class="note">No building selected yet.</div>
       <div id="sel-form" hidden>
@@ -196,6 +214,47 @@
       <p class="note" id="sun-method">Standard used: Korean courts' 일조권 line. On the winter solstice a window needs 2 hours of unbroken sun between 09:00 and 15:00, or 4 hours in total between 08:00 and 16:00. Trees and balconies are not modelled.</p>
     </section>
 
+    <section id="venue-sec" hidden>
+      <div class="step">2 · Draw the event</div>
+      <div class="tools" role="toolbar" aria-label="Drawing tools">
+        <button data-tool="stage">Stage</button>
+        <button data-tool="audience">Audience area</button>
+        <button data-tool="screen">Screen</button>
+        <button data-tool="tent">Tent</button>
+        <button data-tool="tower">Light tower</button>
+        <button data-tool="tree">Tree</button>
+      </div>
+      <p class="note" id="v-tip">Pick a tool, then click the ground. Start with the stage and the audience area.</p>
+      <div class="row" id="v-aud-btns" hidden>
+        <button id="v-aud-done">Finish area</button><button id="v-aud-undo">Undo last point</button>
+      </div>
+      <div id="v-edit"></div>
+      <div id="v-list" class="blk"></div>
+
+      <div class="step" style="margin-top:14px">3 · Check every spot</div>
+      <div class="grid2" style="margin-bottom:10px">
+        <div><label for="v-reach">Stage enjoyable up to (m)</label><input id="v-reach" type="number" min="10" max="300" value="60"></div>
+        <div><label for="v-angle">Screen readable within (°)</label><input id="v-angle" type="number" min="20" max="85" value="60"></div>
+      </div>
+      <button id="v-go" class="primary" disabled>Check the views</button>
+      <div id="v-status" class="status"></div>
+      <div id="v-out" hidden>
+        <div class="kpis">
+          <div class="kpi big"><b id="v-good">—</b><span>of spots see the stage well</span></div>
+          <div class="kpi"><b id="v-screen">—</b><span>rely on a screen</span></div>
+          <div class="kpi"><b id="v-poor">—</b><span>see neither well</span></div>
+          <div class="kpi"><b id="v-area">—</b><span>audience area</span></div>
+          <div class="kpi"><b id="v-cap">—</b><span>people at 2 per m²</span></div>
+        </div>
+        <div class="v-key"><span class="k good"></span>stage <span class="k scr"></span>screen only <span class="k poor"></span>neither</div>
+        <div id="v-screens" class="blk"></div>
+        <button id="v-suggest" style="width:100%;margin-top:10px">Suggest a spot for one more screen</button>
+        <div id="v-sugg" class="note"></div>
+        <button id="v-print" style="width:100%;margin-top:8px">Print layout sheet</button>
+      </div>
+      <p class="note">A screen counts only if it is within 60° of the direction to the stage, since people face the stage. Screens use two rules of thumb: the 4-6-8 rule (video stays readable up to 8× the image height) and about 1 m of closest viewing distance per mm of LED pixel pitch. People blocking each other, ground slope and sound are not modelled.</p>
+    </section>
+
     <section id="solar-sec">
       <div class="step">3 · Analyse</div>
       <button id="go" class="primary" disabled>Analyse this roof</button>
@@ -230,6 +289,8 @@
     <div id="attr">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · Sunshine: NASA POWER</div>
   </main>
 </div>
+<div id="v-sheet" aria-hidden="true"></div>
 <script type="module" src="/app.js"></script>
+<script type="module" src="/venue.js"></script>
 </body>
 </html>
