@@ -10,6 +10,8 @@ mod shade;
 mod sun;
 mod sunlight;
 mod venue;
+mod cctv;
+mod cctv_plan;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};

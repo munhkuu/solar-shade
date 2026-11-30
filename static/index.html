@@ -117,6 +117,19 @@
     #v-sheet td, #v-sheet th { border-bottom: 1px solid #ccc; padding: 3pt 4pt; text-align: left; }
     @page { size: A4; margin: 14mm; }
   }
+  .cam-list button { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; margin-top: 4px;
+    min-height: 44px; background: var(--bg); font-size: 13px; }
+  .cam-list button b { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+    background: #1c7ed6; color: #fff; font-size: 12px; flex: none; }
+  .cam-list button span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .cam-list button em { font-style: normal; color: var(--muted); font-size: 12px; }
+  .cam-list button[aria-pressed=true] { background: var(--bg); color: var(--ink); border-color: #1c7ed6; box-shadow: inset 0 0 0 1px #1c7ed6; }
+  button.danger { color: #e03131; }
+  #cam-actions { gap: 8px; } #cam-actions button { margin-top: 6px; }
+  .dori-key { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); margin: 4px 0; }
+  .dori-key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+  .blk [role=button] { cursor: pointer; }
+  .tabs button { font-size: 12.5px; white-space: normal; line-height: 1.2; }
   @media (max-width: 760px) {
     #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
     main { order: -1; height: 55vh; }
@@ -139,6 +152,7 @@
       <button role="tab" data-mode="solar" aria-selected="true">Roof solar</button>
       <button role="tab" data-mode="sun" aria-selected="false">Window sunlight</button>
       <button role="tab" data-mode="venue" aria-selected="false">Event planner</button>
+      <button role="tab" data-mode="cctv" aria-selected="false">CCTV planner</button>
     </div>
 
     <section>
@@ -274,7 +288,57 @@
       </div>
     </section>
 
-    <section>
+    <section id="cctv-sec" hidden>
+      <div class="step">2 · Place cameras</div>
+      <p class="note">Click the ground for a camera on a pole, or a wall to fix it there. Drag the orange dot to aim it, drag the blue camera to move it.</p>
+      <div id="cam-list" class="cam-list"></div>
+      <fieldset class="hbox" id="cam-form">
+        <legend id="cam-form-title">Settings for the next camera</legend>
+        <label for="cam-lens">Lens (1/2.8" sensor)</label>
+        <select id="cam-lens"></select>
+        <label for="cam-fov">Field of view <b id="cam-fov-l"></b></label>
+        <input id="cam-fov" type="range" min="20" max="120" step="1">
+        <label for="cam-height">Mount height <b id="cam-height-l"></b></label>
+        <input id="cam-height" type="range" min="1.5" max="20" step="0.5">
+        <label for="cam-tilt">Tilt down <b id="cam-tilt-l"></b></label>
+        <input id="cam-tilt" type="range" min="0" max="80" step="1">
+        <div class="grid2">
+          <div><label for="cam-res">Resolution</label>
+            <select id="cam-res"><option value="1920">2 MP (1920 px)</option><option value="2560">4 MP (2560 px)</option><option value="2880">5 MP (2880 px)</option><option value="3840">8 MP (3840 px)</option></select></div>
+          <div><label for="cam-range">Max range (m)</label><input id="cam-range" type="number" min="5" max="200" step="1" inputmode="decimal"></div>
+        </div>
+        <p class="note" id="cam-dori"></p>
+        <div class="row" id="cam-actions"><button id="cam-new" type="button" class="wide">Done, next camera</button><button id="cam-del" type="button" class="wide danger" hidden>Remove</button></div>
+      </fieldset>
+    </section>
+
+    <section id="cctv-area-sec" hidden>
+      <div class="step">3 · Site outline</div>
+      <p class="note" id="area-note">No outline yet: checking everything within 100 m of the cameras.</p>
+      <div class="row"><button id="draw-area" type="button" class="wide">Draw site outline</button><button id="clear-area" type="button" class="wide" hidden>Clear</button></div>
+    </section>
+
+    <section id="cctv-out-sec" hidden>
+      <div class="step">4 · Coverage</div>
+      <div id="cctv-status" class="status" aria-live="polite"></div>
+      <div id="cctv-note" class="status" aria-live="polite"></div>
+      <div id="cctv-out" hidden>
+        <div class="kpis">
+          <div class="kpi big"><b id="c-cov">—</b><span id="c-area">of the area covered</span></div>
+          <div class="kpi"><b id="c-ident">—</b><span>at identify level (faces)</span></div>
+          <div class="kpi"><b id="c-blind">—</b><span>blind spots</span></div>
+        </div>
+        <div class="dori-key" id="dori-key"></div>
+        <div id="c-spots"></div>
+      </div>
+      <button id="cam-suggest" type="button" class="wide">Suggest next camera</button>
+      <label for="plan-title">Site name on the plan</label>
+      <input id="plan-title" type="text" placeholder="e.g. Shop front and car park" maxlength="120" autocomplete="off">
+      <button id="cam-plan" class="primary" disabled style="margin-top:10px">Print installer plan</button>
+      <p class="note">Each spot is checked at 1.6 m (face height). Grades follow EN 62676-4: detect 25, observe 62, recognise 125, identify 250 pixels per metre. Lens angles are for a distortion-free 1/2.8" sensor; use your datasheet angle if it differs. Trees, fences, night lighting and IR reach are not modelled.</p>
+    </section>
+
+    <section id="shadow-sec">
       <div class="step">Shadows at</div>
       <div class="grid2">
         <div><label for="month">Month</label><select id="month"></select></div>

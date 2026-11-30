@@ -2,6 +2,7 @@
 // this file only draws the scene and talks to /api/*.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { initCctv } from "/cctv.js";
 
 const $ = (id) => document.getElementById(id);
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -57,12 +58,15 @@ function projection(lat0, lon0) {
 // ---------- state ----------
 let area = null, selected = -1, meshes = [], heat = null, sunPath = [];
 let mode = "solar", facadeMesh = null, winMarker = null;
+// CCTV planner tab (static/cctv.js), wired to the same scene.
+const cctv = initCctv({ THREE, $, world, camera, controls, renderer, view, toThree, api, status, fmt });
 
 // ---------- mode tabs ----------
 const SUBTITLES = {
   solar: "How much solar power can this roof make, and what shades it?",
   sun: "How many hours of sun does each window get, and what blocks it?",
   venue: "Where can the crowd see the stage and read the screens?",
+  cctv: "Where should the cameras go, and what can they see?",
 };
 document.querySelectorAll(".tabs button").forEach((t) => t.addEventListener("click", () => setMode(t.dataset.mode)));
 function setMode(m) {
@@ -72,7 +76,12 @@ function setMode(m) {
   $("solar-sec").hidden = m !== "solar";
   $("sun-sec").hidden = m !== "sun";
   $("venue-sec").hidden = m !== "venue";
-  $("sel-sec").hidden = m === "venue";
+  $("sel-sec").hidden = m === "venue" || m === "cctv";
+  // CCTV has its own steps 2–4 and no building selection or sun slider.
+  for (const id of ["cctv-sec", "cctv-area-sec", "cctv-out-sec"]) $(id).hidden = m !== "cctv";
+  $("shadow-sec").hidden = m === "cctv";
+  if (selected >= 0) meshes[selected].material = m === "cctv" ? matFor(area.buildings[selected]) : matSel;
+  cctv?.setActive(m === "cctv");
   document.querySelectorAll(".solar-only").forEach((e) => (e.hidden = m !== "solar"));
   $("step2").textContent = m === "solar" ? "2 · Click a roof" : "2 · Click a building";
   clearOverlays();
@@ -83,6 +92,7 @@ const HINTS = {
   solar: "Drag to orbit · scroll to zoom · click a roof",
   sun: "Click a building, then any of its walls for one window",
   venue: "Pick a tool on the left, then click the ground",
+  cctv: "Click the ground or a wall to place a camera",
 };
 
 function clearOverlays() {
@@ -135,6 +145,7 @@ async function loadArea(lat, lon) {
   history.replaceState(null, "", `?lat=${lat}&lon=${lon}${mode !== "solar" ? `&mode=${mode}` : ""}`);
   buildScene();
   if (mode !== "venue") select(pickCentre(), true);
+  cctv.onArea(area);
   await loadSunPath();
 }
 
@@ -229,6 +240,7 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
     -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
   const hit = ray.intersectObjects(meshes)[0];
+  if (mode === "cctv") return cctv.click(e, hit);
   if (!hit) return;
   const idx = hit.object.userData.idx;
   if (picking) return copyFrom(idx);
@@ -243,7 +255,7 @@ function select(i, fly = false) {
   stopPicking();
   if (selected >= 0) meshes[selected].material = matFor(area.buildings[selected]);
   selected = i;
-  meshes[i].material = matSel;
+  meshes[i].material = mode === "cctv" ? matFor(area.buildings[i]) : matSel;
   clearOverlays();
   status("height-status", "");
   $("go-sun").disabled = false;
@@ -582,7 +594,7 @@ function placeSun() {
 const qs = new URLSearchParams(location.search);
 if (qs.has("lat") && qs.has("lon")) {
   $("q").value = `${qs.get("lat")}, ${qs.get("lon")}`;
-  if (["sun", "venue"].includes(qs.get("mode"))) setMode(qs.get("mode"));
+  if (["sun", "venue", "cctv"].includes(qs.get("mode"))) setMode(qs.get("mode"));
   loadArea(+qs.get("lat"), +qs.get("lon")).then(() => {
     if (qs.has("analyse") && selected >= 0) $(mode === "sun" ? "go-sun" : "go").click();
   });

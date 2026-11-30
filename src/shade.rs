@@ -37,8 +37,68 @@ impl<'a> Scene<'a> {
         Self { blockers, max_h }
     }
 
+    /// Every building whose footprint comes within `reach` of `centre`, at any
+    /// height. Use this for point-to-point sight lines ([`Scene::segment_blocker`]),
+    /// which can run downward and so need low buildings too.
+    pub fn near(all: &'a [Building], centre: P2, reach: f64) -> Self {
+        let blockers: Vec<(usize, &Building)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| bbox_distance(centre, b.bbox) <= reach)
+            .collect();
+        let max_h = blockers.iter().map(|(_, b)| b.h).fold(0.0, f64::max);
+        Self { blockers, max_h }
+    }
+
     pub fn blocker_count(&self) -> usize {
         self.blockers.len()
+    }
+
+    /// True if the straight segment from `a` to `b` passes through a building.
+    pub fn segment_blocked(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        self.segment_blocker(a, b).is_some()
+    }
+
+    /// Index of a building that the segment `a`→`b` passes through, if any.
+    /// Works in any direction (up, down or level). Like the ray test, it clips
+    /// the segment to each building's height band, which leaves one 2D
+    /// segment to test against the footprint.
+    pub fn segment_blocker(&self, a: [f64; 3], b: [f64; 3]) -> Option<usize> {
+        if a[2].min(b[2]) >= self.max_h {
+            return None;
+        }
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        for &(idx, bl) in &self.blockers {
+            let (t0, t1) = if d[2].abs() < 1e-12 {
+                if a[2] < bl.min_h || a[2] > bl.h {
+                    continue;
+                }
+                (0.0, 1.0)
+            } else {
+                let ta = (bl.min_h - a[2]) / d[2];
+                let tb = (bl.h - a[2]) / d[2];
+                let (lo, hi) = if ta < tb { (ta, tb) } else { (tb, ta) };
+                let (t0, t1) = (lo.max(0.0), hi.min(1.0));
+                if t0 > t1 {
+                    continue;
+                }
+                (t0, t1)
+            };
+            let p = [a[0] + t0 * d[0], a[1] + t0 * d[1]];
+            let q = [a[0] + t1 * d[0], a[1] + t1 * d[1]];
+            let bb = bl.bbox;
+            if p[0].max(q[0]) < bb[0]
+                || p[0].min(q[0]) > bb[2]
+                || p[1].max(q[1]) < bb[1]
+                || p[1].min(q[1]) > bb[3]
+            {
+                continue;
+            }
+            if geo::segment_hits_poly(p, q, &bl.poly) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// How many possible shaders (other than building `skip`) have guessed heights.
@@ -139,6 +199,76 @@ mod tests {
         let b = wall();
         let s = Scene::for_roof(&b, [0.0, 0.0], 40.0, 500.0);
         assert_eq!(s.blocker_count(), 0);
+    }
+
+    /// A 10 m cube at x 10–20, y −5–5, and a covered passage (6–12 m up) at x 30–40.
+    fn blocks() -> Vec<Building> {
+        vec![
+            Building::new(1, vec![[10.0, -5.0], [20.0, -5.0], [20.0, 5.0], [10.0, 5.0]], 0.0, 10.0),
+            Building::new(2, vec![[30.0, -5.0], [40.0, -5.0], [40.0, 5.0], [30.0, 5.0]], 6.0, 12.0),
+        ]
+    }
+
+    #[test]
+    fn level_segment_through_building_is_blocked() {
+        let b = blocks();
+        let s = Scene::near(&b, [0.0, 0.0], 100.0);
+        assert_eq!(s.segment_blocker([0.0, 0.0, 2.0], [25.0, 0.0, 2.0]), Some(0));
+        // Stops short of the wall.
+        assert!(!s.segment_blocked([0.0, 0.0, 2.0], [9.5, 0.0, 2.0]));
+        // Passes beside it.
+        assert!(!s.segment_blocked([0.0, 6.0, 2.0], [25.0, 6.0, 2.0]));
+    }
+
+    #[test]
+    fn downward_sight_lines() {
+        let b = blocks();
+        let s = Scene::near(&b, [0.0, 0.0], 100.0);
+        // Camera 6 m up, looking down at the ground behind the cube: blocked.
+        assert!(s.segment_blocked([0.0, 0.0, 6.0], [25.0, 0.0, 0.0]));
+        // Same camera, ground in front of the cube: clear.
+        assert!(!s.segment_blocked([0.0, 0.0, 6.0], [8.0, 0.0, 0.0]));
+        // From 60 m up, the line is 12 m high at the far wall (x 20), so it
+        // clears the 10 m roof and lands 5 m behind it.
+        assert!(!s.segment_blocked([0.0, 0.0, 60.0], [25.0, 0.0, 0.0]));
+        // From 30 m up and far away, it is only 0.5 m high there: blocked.
+        assert!(s.segment_blocked([-100.0, 0.0, 30.0], [22.0, 0.0, 0.0]));
+        // Reversed direction (looking up from the ground) gives the same answer.
+        assert!(s.segment_blocked([25.0, 0.0, 0.0], [0.0, 0.0, 6.0]));
+    }
+
+    #[test]
+    fn passage_under_overhang_is_open() {
+        let b = blocks();
+        let s = Scene::near(&b, [0.0, 0.0], 100.0);
+        // At 1.6 m you can see under the 6 m overhang...
+        assert!(!s.segment_blocked([25.0, 0.0, 1.6], [45.0, 0.0, 1.6]));
+        // ...but a line from 9 m up dips through it.
+        assert!(s.segment_blocked([25.0, 0.0, 9.0], [45.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn vertical_segment_inside_footprint() {
+        let b = blocks();
+        let s = Scene::near(&b, [0.0, 0.0], 100.0);
+        assert!(s.segment_blocked([15.0, 0.0, 20.0], [15.0, 0.0, 1.0]));
+        assert!(!s.segment_blocked([15.0, 0.0, 20.0], [15.0, 0.0, 11.0])); // stays above the roof
+    }
+
+    #[test]
+    fn segment_test_agrees_with_upward_ray_test() {
+        let b = wall();
+        let ray = Scene::for_roof(&b, [0.0, 0.0], 0.0, 500.0);
+        let seg = Scene::near(&b, [0.0, 0.0], 500.0);
+        for az in (0..360).step_by(15) {
+            for alt in [3.0f64, 10.0, 25.0, 50.0, 80.0] {
+                let (a, al) = ((az as f64).to_radians(), alt.to_radians());
+                let d = [a.sin() * al.cos(), a.cos() * al.cos(), al.sin()];
+                let o = [0.0, 0.0, 3.0];
+                let far = [o[0] + d[0] * 2000.0, o[1] + d[1] * 2000.0, o[2] + d[2] * 2000.0];
+                assert_eq!(ray.blocked(o, d), seg.segment_blocked(o, far), "az {az} alt {alt}");
+            }
+        }
     }
 
     #[test]

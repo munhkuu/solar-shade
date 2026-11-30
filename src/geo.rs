@@ -27,6 +27,11 @@ impl Projection {
     pub fn to_local(&self, lat: f64, lon: f64) -> P2 {
         [(lon - self.lon0) * self.mx, (lat - self.lat0) * self.my]
     }
+
+    /// Inverse of [`Projection::to_local`]: local metres back to (lat, lon).
+    pub fn to_latlon(&self, p: P2) -> (f64, f64) {
+        (self.lat0 + p[1] / self.my, self.lon0 + p[0] / self.mx)
+    }
 }
 
 /// Axis-aligned bounding box [min_x, min_y, max_x, max_y].
@@ -156,5 +161,7 @@ mod tests {
         let p = Projection::new(47.92, 106.92);
         let d = p.to_local(47.93, 106.92);
         assert!((d[1] - 1112.0).abs() < 5.0, "{d:?}");
+        let (lat, lon) = p.to_latlon(p.to_local(47.9234, 106.9171));
+        assert!((lat - 47.9234).abs() < 1e-9 && (lon - 106.9171).abs() < 1e-9);
     }
 }

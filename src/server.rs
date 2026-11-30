@@ -6,6 +6,7 @@ use crate::heights;
 use crate::osm::{self, Building, USER_AGENT};
 use crate::sunlight;
 use crate::venue;
+use crate::{cctv, cctv_plan, geo};
 use anyhow::Result;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -94,6 +95,7 @@ pub async fn serve(port: u16) -> Result<()> {
             "/venue.js",
             get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../static/venue.js")) }),
         )
+        .merge(cctv_routes())
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("solar-shade running at http://localhost:{port}  (Ctrl+C to stop)");
@@ -341,4 +343,162 @@ async fn venue_plan(State(s): State<Shared>, Json(r): Json<VenueReq>) -> Result<
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!(report)))
+}
+
+// ---------- CCTV planner ----------
+
+fn cctv_routes() -> Router<Shared> {
+    Router::new()
+        .route(
+            "/cctv.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../static/cctv.js")) }),
+        )
+        .route("/api/cctv/info", get(cctv_info))
+        .route("/api/cctv/place", post(cctv_place))
+        .route("/api/cctv/coverage", post(cctv_coverage))
+        .route("/api/cctv/suggest", post(cctv_suggest))
+        .route("/api/cctv/plan", post(cctv_plan_page))
+}
+
+/// Lens presets and DORI colours, so the page uses the same numbers as the engine.
+async fn cctv_info() -> Json<Value> {
+    Json(json!({
+        "lenses": cctv::lenses(),
+        "dori": cctv::DORI.iter().map(|(px, name, color)| json!({ "px_m": px, "name": name, "color": color })).collect::<Vec<_>>(),
+        "blind_color": cctv::BLIND_COLOR,
+        "low_color": cctv::LOW_COLOR,
+        "default_radius": cctv::DEFAULT_RADIUS,
+        "target_h": cctv::DEFAULT_TARGET_H,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CctvReq {
+    area: String,
+    #[serde(default)]
+    cameras: Vec<cctv::Camera>,
+    #[serde(default)]
+    polygon: Option<Vec<geo::P2>>,
+    target_h: Option<f64>,
+    /// Lens and mount settings for a new or suggested camera.
+    template: Option<cctv::Camera>,
+    #[serde(default)]
+    title: String,
+}
+
+struct CctvInput {
+    area: Arc<Area>,
+    cams: Vec<cctv::Camera>,
+    polygon: Option<Vec<geo::P2>>,
+    target_h: f64,
+}
+
+fn cctv_input(s: &AppState, r: &CctvReq) -> Result<CctvInput, ApiError> {
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    if r.cameras.len() > 64 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "at most 64 cameras".into()));
+    }
+    let cams = r
+        .cameras
+        .iter()
+        .cloned()
+        .map(cctv::Camera::sanitized)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "camera settings must be numbers".into()))?;
+    let polygon = match &r.polygon {
+        Some(p) if p.len() > 300 => return Err(ApiError(StatusCode::BAD_REQUEST, "site outline has too many points".into())),
+        Some(p) if p.iter().flatten().any(|v| !v.is_finite() || v.abs() > 5000.0) => {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "site outline is off the map".into()));
+        }
+        Some(p) if p.len() >= 3 => Some(p.clone()),
+        _ => None,
+    };
+    let target_h = r.target_h.filter(|h| h.is_finite()).unwrap_or(cctv::DEFAULT_TARGET_H).clamp(0.0, 10.0);
+    Ok(CctvInput { area, cams, polygon, target_h })
+}
+
+fn template(r: &CctvReq) -> Result<cctv::Camera, ApiError> {
+    r.template
+        .clone()
+        .and_then(cctv::Camera::sanitized)
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "template camera settings are missing".into()))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct PlaceReq {
+    area: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    /// Clicked building, for a wall mount; none for a pole on open ground.
+    building: Option<usize>,
+    template: cctv::Camera,
+}
+
+async fn cctv_place(State(s): State<Shared>, Json(r): Json<PlaceReq>) -> Result<Json<Value>, ApiError> {
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    let t = r
+        .template
+        .sanitized()
+        .filter(|_| r.x.is_finite() && r.y.is_finite() && r.z.is_finite())
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "camera settings must be numbers".into()))?;
+    let cam = match r.building {
+        Some(i) if i < area.buildings.len() => cctv::mount_on_wall(&area.buildings[i], i, [r.x, r.y], r.z, &t),
+        Some(_) => return Err(ApiError(StatusCode::BAD_REQUEST, "no such building".into())),
+        None => cctv::mount_on_pole(&area.buildings, [r.x, r.y], &t),
+    };
+    Ok(Json(json!(cam)))
+}
+
+async fn cctv_coverage(State(s): State<Shared>, Json(r): Json<CctvReq>) -> Result<Json<Value>, ApiError> {
+    let i = cctv_input(&s, &r)?;
+    let report = blocking(move || {
+        let region = cctv::Region::new(i.polygon.as_deref(), &i.cams);
+        cctv::coverage(&i.area.buildings, &i.cams, &region, i.target_h)
+    })
+    .await?;
+    Ok(Json(json!(report)))
+}
+
+async fn cctv_suggest(State(s): State<Shared>, Json(r): Json<CctvReq>) -> Result<Json<Value>, ApiError> {
+    let i = cctv_input(&s, &r)?;
+    let t = template(&r)?;
+    if i.cams.is_empty() && i.polygon.is_none() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "draw the site outline or place one camera first".into()));
+    }
+    let found = blocking(move || {
+        let region = cctv::Region::new(i.polygon.as_deref(), &i.cams);
+        cctv::suggest(&i.area.buildings, &i.cams, &region, &t, i.target_h)
+    })
+    .await?;
+    Ok(Json(json!(found)))
+}
+
+async fn cctv_plan_page(State(s): State<Shared>, Json(r): Json<CctvReq>) -> Result<Html<String>, ApiError> {
+    let i = cctv_input(&s, &r)?;
+    let title = r.title.chars().take(120).collect::<String>();
+    let html = blocking(move || {
+        let region = cctv::Region::new(i.polygon.as_deref(), &i.cams);
+        let report = cctv::coverage(&i.area.buildings, &i.cams, &region, i.target_h);
+        let proj = geo::Projection::new(i.area.lat, i.area.lon);
+        cctv_plan::render(&report, &i.cams, &i.area.buildings, i.polygon.as_deref(), proj, &title)
+    })
+    .await?;
+    Ok(Html(html))
 }

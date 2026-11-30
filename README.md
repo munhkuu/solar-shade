@@ -1,11 +1,14 @@
 # solar-shade
 
-Two tools on one shadow engine:
+Three tools on one line-of-sight engine:
 
 - **Roof solar:** how much solar power a roof can make, and what shades it.
 - **Window sunlight:** how many hours of direct sun every window on every floor
   gets, what blocks it, and whether it meets the Korean courts' winter sunlight
   standard (일조권): on 21 Dec, 2 h unbroken sun between 09:00 and 15:00, or 4 h in total between 08:00 and 16:00.
+- **CCTV planner:** place cameras on walls or poles and see what they cover,
+  how sharply (EN 62676-4 detect / observe / recognise / identify), and where
+  the blind spots are; get a suggested next camera and a printable installer plan.
 
 Type an address (or paste coordinates), click a roof, and get a shade heatmap,
 panel count, kWp and yearly/monthly kWh. Everything is computed locally in
@@ -23,11 +26,21 @@ cargo run --release -- analyze --lat 47.9189 --lon 106.9176 [--height 20] [--til
 ```
 
 Link straight to a place: `http://localhost:8080/?lat=47.9189&lon=106.9176&analyse=1`
-(add `&mode=sun` for window sunlight).
+(add `&mode=sun` for window sunlight, `&mode=cctv` for the CCTV planner).
 
 In sunlight mode, click a building and press *Analyse all windows* to colour
 its facade, then click any wall for that window's 21 December timeline, sun
 hours by month, how much sky it sees, and the buildings that block its sun.
+
+In the CCTV planner, click the ground for a camera on a pole or a wall to fix
+one there. Drag the orange dot to aim it (heading and tilt), drag the camera to
+move it, and set lens (2.8 / 4 / 6 mm on a 1/2.8" sensor or any angle), mount
+height, tilt, resolution and range in the sidebar. Draw the site outline for a
+real coverage number (otherwise it checks 100 m around the cameras).
+*Suggest next camera* tries spots every ~5 m along walls and every 8 m on poles
+and adds the one that covers the most blind area. *Print installer plan* opens
+an A4 page with the coverage map, camera GPS positions and settings, and the
+largest blind spots. Cameras and the outline are kept in the browser per area.
 
 Downloads are cached in `~/.cache/solar-shade/`.
 
@@ -87,6 +100,19 @@ not a crowd-safety assessment.
 5. Spots losing ≤15% to shade count as "good". kWh = good area × packing ×
    module efficiency × 0.8 performance ratio.
 
+### CCTV coverage
+
+1. Ground grid at 0.5 m inside the site outline (cells inside buildings are skipped).
+2. Each cell is checked at 1.6 m, face height. A camera sees it when the point
+   is inside its 16:9 picture and range, and the straight line from the lens is
+   not blocked by a building. That line can go in any direction (also down), so
+   `Scene::segment_blocker` clips it to each building's height band and tests
+   the 2D piece against the footprint. The upward sun rays keep their own,
+   faster test.
+3. Pixel density = `res_w / (2 · depth · tan(hfov/2))`, depth along the camera's
+   axis. EN 62676-4 grades: detect 25, observe 62, recognise 125, identify 250 px/m.
+   Covered = detect level or better from at least one camera.
+
 ## Known limits
 
 - Heights come from OpenStreetMap and are often missing (shown purple, guessed from
@@ -94,6 +120,9 @@ not a crowd-safety assessment.
 - No trees, chimneys, roof shapes or terrain. Every roof is treated as flat.
 - Multipolygon buildings use outer rings only (courtyards count as roof).
 - It's an estimate for screening, not an installer's quote.
+- CCTV: lens angles assume a distortion-free sensor (datasheets often list a
+  wider angle). Trees, fences, parked cars, night lighting and IR reach are not
+  modelled. Check positions on site.
 
 ## Tests
 
