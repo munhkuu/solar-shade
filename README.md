@@ -1,6 +1,6 @@
 # solar-shade
 
-Three tools on one line-of-sight engine:
+Several tools on one line-of-sight engine:
 
 - **Roof solar:** how much solar power a roof can make, and what shades it.
 - **Window sunlight:** how many hours of direct sun every window on every floor
@@ -9,6 +9,9 @@ Three tools on one line-of-sight engine:
 - **CCTV planner:** place cameras on walls or poles and see what they cover,
   how sharply (EN 62676-4 detect / observe / recognise / identify), and where
   the blind spots are; get a suggested next camera and a printable installer plan.
+- **Drone check:** plan a flight and see where buildings block your line of
+  sight to the drone, where it passes too close to a building, and where it goes
+  past your own distance or height limits.
 
 Type an address (or paste coordinates), click a roof, and get a shade heatmap,
 panel count, kWp and yearly/monthly kWh. Everything is computed locally in
@@ -26,7 +29,7 @@ cargo run --release -- analyze --lat 47.9189 --lon 106.9176 [--height 20] [--til
 ```
 
 Link straight to a place: `http://localhost:8080/?lat=47.9189&lon=106.9176&analyse=1`
-(add `&mode=sun` for window sunlight, `&mode=cctv` for the CCTV planner).
+(add `&mode=sun` for window sunlight, `&mode=cctv` for the CCTV planner, `&mode=drone` for the drone check).
 
 In sunlight mode, click a building and press *Analyse all windows* to colour
 its facade, then click any wall for that window's 21 December timeline, sun
@@ -88,6 +91,37 @@ Try it: `http://localhost:8080/?lat=47.9189&lon=106.9176&mode=venue&demo=1&sugge
 Not modelled: people blocking each other, ground slope, sound. It's a planning aid,
 not a crowd-safety assessment.
 
+## Drone check
+
+Click the map where you will stand (the pilot), then click to add waypoints
+and set each one's height above the ground. Drag any point to move it. Every
+5 m along the path the drone is checked from your eye:
+
+- **Line of sight:** is the straight line from your eye to the drone free of
+  buildings, and if not, which building is in the way.
+- **Distance:** across the ground and in a straight line (slant).
+- **Clearance:** the gap to the nearest building, split into across and above/below.
+
+The path turns **green** (in sight and clear), **red** (a building blocks the
+view) or **orange** (too close to a building, or past your limits). The summary
+gives the share of the path in sight and lists the worst stretches; click one to
+draw the sight line and highlight the building. **Move pilot to best spot**
+tests a 25 × 25 grid of places to stand around the path (never inside a
+building) and moves you to the one that keeps the most of the path in sight and
+within your distance limit, with an undo.
+
+Max distance, max height and minimum gap to buildings are **your settings**.
+The defaults (500 m, 120 m, 10 m) are examples, not legal limits. Drone rules
+differ by country (for example Mongolia and Korea) and by place, so check the
+current local law and permits before you fly.
+
+If you stand on a roof, set your eye height to the roof height plus your own;
+the tool warns you when your spot is inside a building's outline.
+
+API: `POST /api/drone` and `POST /api/drone/best` with
+`{area, pilot: {x, y, h}, waypoints: [{x, y, h}], limits}` (local metres from
+`/api/area`); `src/drone.rs` works in lat/lon and height above ground.
+
 ## How it works
 
 1. Grid the roof at 1 m (0.6 m keep-clear strip along the edges).
@@ -123,6 +157,10 @@ not a crowd-safety assessment.
 - CCTV: lens angles assume a distortion-free sensor (datasheets often list a
   wider angle). Trees, fences, parked cars, night lighting and IR reach are not
   modelled. Check positions on site.
+- Drone check: the ground is flat (no hills or terrain yet), trees are not
+  modelled, and only buildings inside the loaded map (300 m around the search
+  point) are known; points beyond it are counted and flagged. "In sight" means
+  no building in the way, not that a small drone is still visible to the eye.
 
 ## Tests
 

@@ -85,6 +85,25 @@ pub fn segment_hits_poly(a: P2, b: P2, poly: &[P2]) -> bool {
     (0..n).any(|i| segments_intersect(a, b, poly[i], poly[(i + 1) % n]))
 }
 
+/// Where the segment a→b first touches the polygon, as a fraction 0..=1 of
+/// its length (0 when `a` is already inside). None if it never touches.
+pub fn segment_poly_entry(a: P2, b: P2, poly: &[P2]) -> Option<f64> {
+    if point_in_poly(a, poly) {
+        return Some(0.0);
+    }
+    let n = poly.len();
+    (0..n)
+        .filter_map(|i| {
+            let (q1, q2) = (poly[i], poly[(i + 1) % n]);
+            if !segments_intersect(a, b, q1, q2) {
+                return None;
+            }
+            let (d1, d2) = (cross(q1, q2, a), cross(q1, q2, b));
+            Some(d1 / (d1 - d2))
+        })
+        .min_by(f64::total_cmp)
+}
+
 /// Distance from point p to segment a-b.
 pub fn dist_to_segment(p: P2, a: P2, b: P2) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -163,5 +182,13 @@ mod tests {
         assert!((d[1] - 1112.0).abs() < 5.0, "{d:?}");
         let (lat, lon) = p.to_latlon(p.to_local(47.9234, 106.9171));
         assert!((lat - 47.9234).abs() < 1e-9 && (lon - 106.9171).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segment_entry_fraction() {
+        let t = segment_poly_entry([-10.0, 5.0], [10.0, 5.0], &SQ).unwrap();
+        assert!((t - 0.5).abs() < 1e-9, "{t}");
+        assert_eq!(segment_poly_entry([5.0, 5.0], [20.0, 5.0], &SQ), Some(0.0));
+        assert_eq!(segment_poly_entry([-10.0, 5.0], [-1.0, 5.0], &SQ), None);
     }
 }

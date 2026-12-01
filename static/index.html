@@ -130,6 +130,31 @@
   .dori-key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
   .blk [role=button] { cursor: pointer; }
   .tabs button { font-size: 12.5px; white-space: normal; line-height: 1.2; }
+  /* drone check */
+  .d-tools { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 4px; }
+  .d-tools button { min-height: 36px; }
+  .d-tools button[aria-pressed=true] { background: var(--ink); color: var(--panel); border-color: transparent; }
+  ol.wps { list-style: none; padding: 0; margin: 8px 0 0; counter-reset: wp; max-height: 220px; overflow-y: auto; }
+  ol.wps li { display: grid; grid-template-columns: 26px 1fr 84px 36px; gap: 6px; align-items: center;
+    padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  ol.wps li.sel { background: var(--chip); border-radius: 6px; }
+  ol.wps li.sel .num { background: #0b3d91; }
+  ol.wps .num { width: 22px; height: 22px; border-radius: 50%; background: #1c7ed6; color: #fff;
+    display: grid; place-items: center; font-size: 12px; font-weight: 600; }
+  ol.wps input { padding: 5px 6px; }
+  ol.wps button { padding: 4px; min-height: 32px; }
+  .chips { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
+  .chip i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .c-ok { background: #2f9e44; } .c-blocked { background: #e03131; } .c-warn { background: #f08c00; } .c-pilot { background: #1c7ed6; }
+  .issues { margin-top: 6px; }
+  .issues button { display: grid; grid-template-columns: 12px 1fr auto; gap: 8px; align-items: start; width: 100%;
+    text-align: left; white-space: normal; background: var(--bg); margin-top: 4px; font-size: 13px; }
+  .issues button i { width: 10px; height: 10px; border-radius: 50%; margin-top: 4px; }
+  .issues small { color: var(--muted); white-space: nowrap; }
+  .warnbox { background: var(--chip); border-left: 3px solid var(--warn); padding: 8px 10px; border-radius: 6px;
+    font-size: 13px; margin: 8px 0; }
+  details summary { cursor: pointer; font-weight: 500; padding: 4px 0; }
+  .linkbtn { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; }
   @media (max-width: 760px) {
     #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
     main { order: -1; height: 55vh; }
@@ -153,6 +178,7 @@
       <button role="tab" data-mode="sun" aria-selected="false">Window sunlight</button>
       <button role="tab" data-mode="venue" aria-selected="false">Event planner</button>
       <button role="tab" data-mode="cctv" aria-selected="false">CCTV planner</button>
+      <button role="tab" data-mode="drone" aria-selected="false">Drone check</button>
     </div>
 
     <section>
@@ -336,6 +362,55 @@
       <input id="plan-title" type="text" placeholder="e.g. Shop front and car park" maxlength="120" autocomplete="off">
       <button id="cam-plan" class="primary" disabled style="margin-top:10px">Print installer plan</button>
       <p class="note">Each spot is checked at 1.6 m (face height). Grades follow EN 62676-4: detect 25, observe 62, recognise 125, identify 250 pixels per metre. Lens angles are for a distortion-free 1/2.8" sensor; use your datasheet angle if it differs. Trees, fences, night lighting and IR reach are not modelled.</p>
+    </section>
+
+    <section id="drone-sec" hidden>
+      <div class="step">2 · Plan the flight</div>
+      <p class="note" id="d-howto">Click the map where you will stand. Then click to add waypoints. Drag any point to move it.</p>
+      <div class="d-tools" role="toolbar" aria-label="Flight path tools">
+        <button id="d-pilot" aria-pressed="true" title="Your next click places the pilot">Place pilot</button>
+        <button id="d-undo" title="Remove the last waypoint">Undo point</button>
+        <button id="d-clear" title="Remove all waypoints">Clear path</button>
+      </div>
+      <div class="grid2">
+        <div><label for="d-eye">Pilot eye height (m)</label><input id="d-eye" type="number" min="0" max="500" step="0.1" value="1.7"></div>
+        <div><label for="d-newh">New points fly at (m)</label><input id="d-newh" type="number" min="0" max="2000" step="1" value="40"></div>
+      </div>
+      <div id="d-pilot-warn" class="warnbox" hidden></div>
+      <ol class="wps" id="d-wps" aria-label="Waypoints"></ol>
+      <p class="note" id="d-empty">No waypoints yet.</p>
+    </section>
+
+    <section id="drone-res" hidden>
+      <div class="step">3 · Can you see it the whole way?</div>
+      <div id="d-status" class="status"></div>
+      <div id="d-out" hidden>
+        <div class="kpis">
+          <div class="kpi big"><b id="d-vis">—</b><span>of the path is in your line of sight</span></div>
+          <div class="kpi"><b id="d-ok">—</b><span>all clear (green)</span></div>
+          <div class="kpi"><b id="d-len">—</b><span>path length</span></div>
+          <div class="kpi"><b id="d-far">—</b><span>furthest from you</span></div>
+          <div class="kpi"><b id="d-clr">—</b><span>closest to a building</span></div>
+        </div>
+        <div class="chips"><span class="chip"><i class="c-ok"></i>in sight</span><span class="chip"><i class="c-blocked"></i>blocked by a building</span><span class="chip"><i class="c-warn"></i>too close or past your limits</span><span class="chip"><i class="c-pilot"></i>you</span></div>
+        <div id="d-map-warn" class="warnbox" hidden></div>
+        <div class="note" id="d-issues-h">Worst spots (click to look)</div>
+        <div class="issues" id="d-issues"></div>
+        <div style="margin-top:12px">
+          <button id="d-best" class="primary">Move pilot to best spot</button>
+          <div id="d-best-status" class="status"></div>
+        </div>
+      </div>
+      <details style="margin-top:12px">
+        <summary>Your limits</summary>
+        <div class="grid2">
+          <div><label for="d-maxd">Max distance from you (m)</label><input id="d-maxd" type="number" min="1" step="10" value="500"></div>
+          <div><label for="d-maxh">Max height above ground (m)</label><input id="d-maxh" type="number" min="1" step="5" value="120"></div>
+          <div><label for="d-minc">Min gap to buildings (m)</label><input id="d-minc" type="number" min="0" step="1" value="10"></div>
+        </div>
+        <p class="note">These are example values, not legal limits. Drone rules differ by country (for example Mongolia and Korea) and by place: distance, height, line-of-sight and no-fly zones. Check the current local law and get any permits before you fly.</p>
+      </details>
+      <p class="note">Limits of this check: the ground is treated as flat (no hills yet), trees are not modelled, and building heights come from OpenStreetMap and can be wrong. Line of sight here means no building in the way. It doesn't account for haze, glare, or a drone too small to see at that distance.</p>
     </section>
 
     <section id="shadow-sec">

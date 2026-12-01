@@ -3,6 +3,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { initCctv } from "/cctv.js";
+import { initDrone } from "/drone.js";
 
 const $ = (id) => document.getElementById(id);
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -67,6 +68,7 @@ const SUBTITLES = {
   sun: "How many hours of sun does each window get, and what blocks it?",
   venue: "Where can the crowd see the stage and read the screens?",
   cctv: "Where should the cameras go, and what can they see?",
+  drone: "Can you keep your drone in sight the whole flight, and where do buildings get in the way?",
 };
 document.querySelectorAll(".tabs button").forEach((t) => t.addEventListener("click", () => setMode(t.dataset.mode)));
 function setMode(m) {
@@ -76,16 +78,18 @@ function setMode(m) {
   $("solar-sec").hidden = m !== "solar";
   $("sun-sec").hidden = m !== "sun";
   $("venue-sec").hidden = m !== "venue";
-  $("sel-sec").hidden = m === "venue" || m === "cctv";
+  $("sel-sec").hidden = m === "venue" || m === "cctv" || m === "drone";
+  $("drone-sec").hidden = $("drone-res").hidden = m !== "drone";
   // CCTV has its own steps 2–4 and no building selection or sun slider.
   for (const id of ["cctv-sec", "cctv-area-sec", "cctv-out-sec"]) $(id).hidden = m !== "cctv";
-  $("shadow-sec").hidden = m === "cctv";
-  if (selected >= 0) meshes[selected].material = m === "cctv" ? matFor(area.buildings[selected]) : matSel;
+  $("shadow-sec").hidden = m === "cctv" || m === "drone";
+  if (selected >= 0) meshes[selected].material = m === "cctv" || m === "drone" ? matFor(area.buildings[selected]) : matSel;
   cctv?.setActive(m === "cctv");
   document.querySelectorAll(".solar-only").forEach((e) => (e.hidden = m !== "solar"));
   $("step2").textContent = m === "solar" ? "2 · Click a roof" : "2 · Click a building";
   clearOverlays();
   if (area) $("hint").textContent = HINTS[m];
+  drone.setActive(m === "drone"); // after the default hint, so it can show its own
   document.dispatchEvent(new CustomEvent("ss:mode", { detail: m }));
 }
 const HINTS = {
@@ -93,6 +97,7 @@ const HINTS = {
   sun: "Click a building, then any of its walls for one window",
   venue: "Pick a tool on the left, then click the ground",
   cctv: "Click the ground or a wall to place a camera",
+  drone: "Click where you will stand, then click to add waypoints",
 };
 
 function clearOverlays() {
@@ -108,6 +113,9 @@ const matFix = new THREE.MeshStandardMaterial({ color: 0xa8dcc6, roughness: 0.9 
 const matFor = (b) => ({ guessed: matEst, corrected: matFix })[b.height_source] || matOk;
 const SRC_LABEL = { map: "from the map", guessed: "guessed", corrected: "corrected by you" };
 const srcTag = (b) => b.height_source === "guessed" ? ' <span class="tag">(height guessed)</span>' : "";
+// Drone check tab (static/drone.js), wired to the same scene.
+const drone = initDrone({ THREE, $, world, camera, controls, renderer, view, toThree, api, status, fmt, matFor,
+  get meshes() { return meshes; } });
 
 // ---------- loading an area ----------
 $("search").addEventListener("submit", async (e) => {
@@ -146,6 +154,7 @@ async function loadArea(lat, lon) {
   buildScene();
   if (mode !== "venue") select(pickCentre(), true);
   cctv.onArea(area);
+  drone.onArea(area);
   await loadSunPath();
 }
 
@@ -234,7 +243,8 @@ const ray = new THREE.Raycaster();
 let downAt = null;
 renderer.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
 renderer.domElement.addEventListener("pointerup", (e) => {
-  if (mode === "venue") return; // the event planner (venue.js) handles its own clicks
+  // The event planner (venue.js) and drone check (drone.js) handle their own clicks.
+  if (mode === "venue" || mode === "drone") return;
   if (!area || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5) return;
   const rect = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -255,7 +265,7 @@ function select(i, fly = false) {
   stopPicking();
   if (selected >= 0) meshes[selected].material = matFor(area.buildings[selected]);
   selected = i;
-  meshes[i].material = mode === "cctv" ? matFor(area.buildings[i]) : matSel;
+  meshes[i].material = mode === "cctv" || mode === "drone" ? matFor(area.buildings[i]) : matSel;
   clearOverlays();
   status("height-status", "");
   $("go-sun").disabled = false;
@@ -594,7 +604,7 @@ function placeSun() {
 const qs = new URLSearchParams(location.search);
 if (qs.has("lat") && qs.has("lon")) {
   $("q").value = `${qs.get("lat")}, ${qs.get("lon")}`;
-  if (["sun", "venue", "cctv"].includes(qs.get("mode"))) setMode(qs.get("mode"));
+  if (["sun", "venue", "cctv", "drone"].includes(qs.get("mode"))) setMode(qs.get("mode"));
   loadArea(+qs.get("lat"), +qs.get("lon")).then(() => {
     if (qs.has("analyse") && selected >= 0) $(mode === "sun" ? "go-sun" : "go").click();
   });

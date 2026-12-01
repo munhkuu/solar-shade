@@ -146,6 +146,49 @@ fn bbox_distance(p: P2, bb: [f64; 4]) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
+impl<'a> Scene<'a> {
+    /// Like [`Scene::segment_blocker`], but returns the building the segment
+    /// reaches first (nearest to `a`) and how far along a→b (0..=1) it is
+    /// first touched. Line-of-sight reports use this to name the building
+    /// that is actually in the way, not just any one that is.
+    pub fn nearest_blocker(&self, a: [f64; 3], b: [f64; 3]) -> Option<(usize, f64)> {
+        if a[2].min(b[2]) >= self.max_h {
+            return None;
+        }
+        self.blockers
+            .iter()
+            .filter_map(|&(idx, bl)| segment_entry(a, b, bl).map(|t| (idx, t)))
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+    }
+}
+
+/// Where the segment a→b first touches building `bl`, as a fraction 0..=1
+/// of a→b, or None if it misses. Same clipping as `segment_blocker`.
+pub fn segment_entry(a: [f64; 3], b: [f64; 3], bl: &Building) -> Option<f64> {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let (t0, t1) = if d[2].abs() < 1e-12 {
+        if a[2] < bl.min_h || a[2] > bl.h {
+            return None;
+        }
+        (0.0, 1.0)
+    } else {
+        let ta = (bl.min_h - a[2]) / d[2];
+        let tb = (bl.h - a[2]) / d[2];
+        let (t0, t1) = (ta.min(tb).max(0.0), ta.max(tb).min(1.0));
+        if t0 > t1 {
+            return None;
+        }
+        (t0, t1)
+    };
+    let p = [a[0] + t0 * d[0], a[1] + t0 * d[1]];
+    let q = [a[0] + t1 * d[0], a[1] + t1 * d[1]];
+    let bb = bl.bbox;
+    if p[0].max(q[0]) < bb[0] || p[0].min(q[0]) > bb[2] || p[1].max(q[1]) < bb[1] || p[1].min(q[1]) > bb[3] {
+        return None;
+    }
+    geo::segment_poly_entry(p, q, &bl.poly).map(|s| t0 + s * (t1 - t0))
+}
+
 /// Fixed set of sky directions for the sky-view factor, cosine-weighted
 /// (so each carries equal weight for diffuse light on a flat surface).
 pub fn sky_samples(n: usize) -> Vec<[f64; 3]> {
@@ -276,6 +319,43 @@ mod tests {
         for d in sky_samples(64) {
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-9 && d[2] > 0.0);
+        }
+    }
+
+    #[test]
+    fn nearest_blocker_says_where_the_wall_is_hit() {
+        let b = wall();
+        let s = Scene::near(&b, [0.0, 0.0], 500.0);
+        // Pilot north of the wall at eye height, drone 60 m south at 20 m.
+        let (idx, t) = s.nearest_blocker([0.0, 0.0, 1.7], [0.0, -60.0, 20.0]).unwrap();
+        assert_eq!(idx, 0);
+        assert!((t - 10.0 / 60.0).abs() < 1e-9, "enters the wall at y = -10: {t}");
+        // Steep enough to be above 30 m by y = -10: 1.7 + (200 - 1.7) / 6 ≈ 34.8 m.
+        assert!(s.nearest_blocker([0.0, 0.0, 1.7], [0.0, -60.0, 200.0]).is_none());
+    }
+
+    #[test]
+    fn nearest_blocker_picks_the_first_building_on_the_line() {
+        let mut b = wall();
+        b.push(Building::new(2, vec![[-5.0, -40.0], [5.0, -40.0], [5.0, -30.0], [-5.0, -30.0]], 0.0, 50.0));
+        let s = Scene::near(&b, [0.0, 0.0], 500.0);
+        // From the south, the tower (y -40..-30) comes before the wall.
+        assert_eq!(s.nearest_blocker([0.0, -60.0, 1.7], [0.0, 0.0, 5.0]).map(|x| x.0), Some(1));
+        // From the north, the wall comes first.
+        assert_eq!(s.nearest_blocker([0.0, 0.0, 5.0], [0.0, -60.0, 1.7]).map(|x| x.0), Some(0));
+    }
+
+    #[test]
+    fn nearest_blocker_agrees_with_segment_blocker() {
+        let mut b = blocks();
+        b.extend(wall());
+        let s = Scene::near(&b, [0.0, 0.0], 500.0);
+        // A fan of lines in all directions, up, down and level.
+        for i in 0..400 {
+            let f = i as f64;
+            let a = [(f * 7.3) % 120.0 - 60.0, (f * 3.1) % 90.0 - 45.0, (f * 1.7) % 40.0];
+            let e = [(f * 5.9) % 120.0 - 60.0, (f * 9.7) % 90.0 - 45.0, (f * 2.3) % 45.0];
+            assert_eq!(s.nearest_blocker(a, e).is_some(), s.segment_blocked(a, e), "{a:?} → {e:?}");
         }
     }
 }

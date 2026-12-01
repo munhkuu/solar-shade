@@ -6,7 +6,8 @@ use crate::heights;
 use crate::osm::{self, Building, USER_AGENT};
 use crate::sunlight;
 use crate::venue;
-use crate::{cctv, cctv_plan, geo};
+use crate::{cctv, cctv_plan, drone, geo};
+use crate::geo::Projection;
 use anyhow::Result;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -22,6 +23,8 @@ use std::sync::{Arc, Mutex};
 pub struct Area {
     pub lat: f64,
     pub lon: f64,
+    /// How far around (lat, lon) buildings were loaded, metres.
+    pub radius: f64,
     pub buildings: Vec<Building>,
     pub climate: Climate,
 }
@@ -37,7 +40,7 @@ pub async fn load_area(client: &reqwest::Client, lat: f64, lon: f64, radius: f64
     });
     let mut buildings = buildings?;
     heights::apply_saved(&mut buildings, &heights::default_path());
-    Ok(Area { lat, lon, buildings, climate })
+    Ok(Area { lat, lon, radius, buildings, climate })
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -96,6 +99,12 @@ pub async fn serve(port: u16) -> Result<()> {
             get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../static/venue.js")) }),
         )
         .merge(cctv_routes())
+        .route(
+            "/drone.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../static/drone.js")) }),
+        )
+        .route("/api/drone", post(drone_check))
+        .route("/api/drone/best", post(drone_best))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("solar-shade running at http://localhost:{port}  (Ctrl+C to stop)");
@@ -501,4 +510,71 @@ async fn cctv_plan_page(State(s): State<Shared>, Json(r): Json<CctvReq>) -> Resu
     })
     .await?;
     Ok(Html(html))
+}
+
+/// A point in the viewer's local metres (east, north).
+#[derive(Deserialize)]
+struct LocalPt {
+    x: f64,
+    y: f64,
+    /// Waypoint height above ground, or pilot eye height, metres.
+    h: f64,
+}
+
+#[derive(Deserialize)]
+struct DroneReq {
+    area: String,
+    pilot: LocalPt,
+    waypoints: Vec<LocalPt>,
+    #[serde(default)]
+    limits: drone::Limits,
+}
+
+fn drone_input(s: &AppState, r: &DroneReq) -> Result<(Arc<Area>, Projection, drone::Pilot, Vec<drone::Waypoint>), ApiError> {
+    let area = s
+        .areas
+        .lock()
+        .unwrap()
+        .get(&r.area)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "area not loaded, search again".into()))?;
+    if r.waypoints.is_empty() || r.waypoints.len() > 200 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "add 1 to 200 waypoints".into()));
+    }
+    let finite = |p: &LocalPt| p.x.is_finite() && p.y.is_finite() && p.h.is_finite() && p.x.hypot(p.y) < 20_000.0;
+    if !finite(&r.pilot) || !r.waypoints.iter().all(finite) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "positions must be numbers within 20 km".into()));
+    }
+    let proj = Projection::new(area.lat, area.lon);
+    let (lat, lon) = proj.to_latlon([r.pilot.x, r.pilot.y]);
+    let pilot = drone::Pilot { lat, lon, eye: r.pilot.h.clamp(0.0, 1000.0) };
+    let wps = r
+        .waypoints
+        .iter()
+        .map(|w| {
+            let (lat, lon) = proj.to_latlon([w.x, w.y]);
+            drone::Waypoint { lat, lon, alt: w.h.clamp(0.0, 10_000.0) }
+        })
+        .collect();
+    Ok((area, proj, pilot, wps))
+}
+
+async fn drone_check(State(s): State<Shared>, Json(r): Json<DroneReq>) -> Result<Json<Value>, ApiError> {
+    let (area, proj, pilot, wps) = drone_input(&s, &r)?;
+    let limits = r.limits;
+    let report = tokio::task::spawn_blocking(move || {
+        drone::analyze(&area.buildings, &proj, pilot, &wps, limits, area.radius)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(report)))
+}
+
+async fn drone_best(State(s): State<Shared>, Json(r): Json<DroneReq>) -> Result<Json<Value>, ApiError> {
+    let (area, proj, pilot, wps) = drone_input(&s, &r)?;
+    let limits = r.limits;
+    let best = tokio::task::spawn_blocking(move || drone::best_pilot(&area.buildings, &proj, pilot, &wps, limits))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(best)))
 }

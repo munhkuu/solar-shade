@@ -12,6 +12,7 @@ mod sunlight;
 mod venue;
 mod cctv;
 mod cctv_plan;
+mod drone;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
